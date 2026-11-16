@@ -1,0 +1,98 @@
+name: Publish Docker Image to GHCR
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to build from (e.g., v1.32.2 or main)'
+        required: true
+        default: 'main'
+      version:
+        description: "Version tag without leading v, or 'latest' to auto-resolve from tauri.conf.json"
+        required: true
+        default: 'latest'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-publish-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout specified ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Resolve and validate version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          TAURI_VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+
+          if [ "$INPUT_VERSION" = "latest" ]; then
+            # latest: 自动采用 tauri.conf.json 中的真实版本
+            RESOLVED_VERSION="$TAURI_VERSION"
+            IS_LATEST="true"
+            echo "Input is 'latest', resolved version from tauri.conf.json: $RESOLVED_VERSION"
+          else
+            # 具体版本: 必须与 tauri.conf.json 严格一致
+            if [ "$TAURI_VERSION" != "$INPUT_VERSION" ]; then
+              echo "Version mismatch: tauri.conf.json has '$TAURI_VERSION', input is '$INPUT_VERSION'"
+              exit 1
+            fi
+            RESOLVED_VERSION="$INPUT_VERSION"
+            IS_LATEST="false"
+            echo "Version validated: $RESOLVED_VERSION"
+          fi
+
+          echo "resolved=$RESOLVED_VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_latest=$IS_LATEST" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable=${{ steps.version.outputs.is_latest == 'true' }}
+            type=raw,value=${{ steps.version.outputs.resolved }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.resolved }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
