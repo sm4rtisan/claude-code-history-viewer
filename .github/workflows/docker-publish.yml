@@ -1,4 +1,4 @@
-name: Publish Docker Image to GHCR
+name: Publish Docker Image to GHCR (ARM64 Only)
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: docker-publish-${{ inputs.version }}
+  group: docker-publish-arm64-${{ inputs.version }}
   cancel-in-progress: false
 
 env:
@@ -26,7 +26,9 @@ env:
 
 jobs:
   build-and-push:
-    runs-on: ubuntu-latest
+    # 关键修改：使用 GitHub 官方提供的原生 ARM64 运行器，彻底避免 QEMU 模拟
+    # 如果是公开仓库，完全免费；私有仓库按分钟计费
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
       - name: Checkout specified ref
@@ -44,12 +46,10 @@ jobs:
           TAURI_VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
 
           if [ "$INPUT_VERSION" = "latest" ]; then
-            # latest: 自动采用 tauri.conf.json 中的真实版本
             RESOLVED_VERSION="$TAURI_VERSION"
             IS_LATEST="true"
             echo "Input is 'latest', resolved version from tauri.conf.json: $RESOLVED_VERSION"
           else
-            # 具体版本: 必须与 tauri.conf.json 严格一致
             if [ "$TAURI_VERSION" != "$INPUT_VERSION" ]; then
               echo "Version mismatch: tauri.conf.json has '$TAURI_VERSION', input is '$INPUT_VERSION'"
               exit 1
@@ -62,9 +62,7 @@ jobs:
           echo "resolved=$RESOLVED_VERSION" >> "$GITHUB_OUTPUT"
           echo "is_latest=$IS_LATEST" >> "$GITHUB_OUTPUT"
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
+      # 注意：因为使用了原生 ARM 运行器，不需要再 Set up QEMU
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -85,13 +83,14 @@ jobs:
             type=raw,value=${{ steps.version.outputs.resolved }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.resolved }}
 
-      - name: Build and push Docker image
+      - name: Build and push Docker image (ARM64)
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           push: true
-          platforms: linux/amd64,linux/arm64
+          # 这里只指定 ARM64 架构
+          platforms: linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
