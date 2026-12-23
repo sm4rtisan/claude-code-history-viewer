@@ -7,8 +7,8 @@ use crate::models::{ProjectMetadata, SessionMetadata, UserMetadata, UserSettings
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use tauri::State;
+use std::sync::{Mutex, OnceLock};
+use tauri::{AppHandle, State};
 
 /// Validate a metadata project key.
 ///
@@ -41,6 +41,14 @@ pub(crate) fn validate_project_metadata_key(project_path: &str) -> Result<(), St
     Ok(())
 }
 
+/// The event every desktop window hears after user metadata was saved, with
+/// the whole saved metadata (`USER_METADATA_CHANGED_EVENT` in
+/// `src/services/settingsSync.ts`).
+pub const USER_METADATA_CHANGED_EVENT: &str = "user-metadata-changed";
+
+/// Called with the saved metadata after each save, under the write lock.
+type SaveObserver = Box<dyn Fn(&UserMetadata) + Send + Sync>;
+
 /// Application state for metadata management
 pub struct MetadataState {
     /// Cached metadata with mutex for thread-safe access
@@ -49,6 +57,10 @@ pub struct MetadataState {
     /// writers cannot overwrite each other's changes. Async so it may be held
     /// across `.await`; readers only take the `metadata` lock.
     pub(crate) write_lock: tauri::async_runtime::Mutex<()>,
+    /// Told of every save (the desktop app: announce it to every window).
+    /// Called under `write_lock`, so saves are announced in the order they
+    /// were made. Unset in the `WebUI` server.
+    on_saved: OnceLock<SaveObserver>,
 }
 
 impl Default for MetadataState {
@@ -56,13 +68,25 @@ impl Default for MetadataState {
         Self {
             metadata: Mutex::new(None),
             write_lock: tauri::async_runtime::Mutex::new(()),
+            on_saved: OnceLock::new(),
         }
     }
 }
 
-/// Apply `mutate` to the current metadata, persist it, then update the cache,
-/// all under `write_lock`. Every metadata writer goes through here. The cache
-/// is only replaced once the disk write succeeded.
+impl MetadataState {
+    /// Calls `observer` with the metadata after each save from now on. Set
+    /// once; a second observer is ignored.
+    pub fn observe_saves(&self, observer: impl Fn(&UserMetadata) + Send + Sync + 'static) {
+        if self.on_saved.set(Box::new(observer)).is_err() {
+            log::warn!("metadata: a save observer is already set");
+        }
+    }
+}
+
+/// Apply `mutate` to the current metadata, persist it, then update the cache
+/// and tell the save observer, all under `write_lock`. Every metadata writer
+/// goes through here. The cache is only replaced once the disk write
+/// succeeded.
 pub(crate) async fn mutate_and_save<F>(
     state: &MetadataState,
     mutate: F,
@@ -70,17 +94,48 @@ pub(crate) async fn mutate_and_save<F>(
 where
     F: FnOnce(&mut UserMetadata) + Send + 'static,
 {
+    mutate_and_save_with(state, mutate)
+        .await
+        .map(|(saved, ())| saved)
+}
+
+async fn mutate_and_save_with<F, T>(
+    state: &MetadataState,
+    mutate: F,
+) -> Result<(UserMetadata, T), String>
+where
+    F: FnOnce(&mut UserMetadata) -> T + Send + 'static,
+    T: Send + 'static,
+{
     let _write = state.write_lock.lock().await;
-    let mut metadata = state
+    let cached = state
         .metadata
         .lock()
         .map_err(|e| format!("Failed to lock metadata: {e}"))?
-        .clone()
-        .unwrap_or_else(UserMetadata::new);
+        .clone();
 
-    let saved = tauri::async_runtime::spawn_blocking(move || {
-        mutate(&mut metadata);
-        save_metadata_to_disk(&metadata).map(|()| metadata)
+    let (saved, result) = tauri::async_runtime::spawn_blocking(move || {
+        // Nothing loaded yet (a save before any load, e.g. the WebUI server
+        // after a restart): start from the file, its records and revision,
+        // not from an empty copy that would overwrite them (#829). A file
+        // that cannot be read fails the save, so it is never replaced; one
+        // that no longer parses is replaced, as before.
+        let mut metadata = match cached {
+            Some(metadata) => metadata,
+            None => match read_metadata_file(&get_user_data_path()?)? {
+                None => UserMetadata::new(),
+                Some(content) => parse_metadata(&content).unwrap_or_else(|error| {
+                    log::warn!("metadata: replacing a file that does not parse: {error}");
+                    UserMetadata::new()
+                }),
+            },
+        };
+        // Taken before `mutate`: a whole-metadata save brings the caller's
+        // copy, whose revision may be older than the cached one.
+        let revision = metadata.revision + 1;
+        let result = mutate(&mut metadata);
+        metadata.revision = revision;
+        save_metadata_to_disk(&metadata).map(|()| (metadata, result))
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
@@ -89,7 +144,10 @@ where
         .metadata
         .lock()
         .map_err(|e| format!("Failed to lock metadata: {e}"))? = Some(saved.clone());
-    Ok(saved)
+    if let Some(observer) = state.on_saved.get() {
+        observer(&saved);
+    }
+    Ok((saved, result))
 }
 
 /// Get the metadata folder path (~/.claude-history-viewer)
@@ -101,6 +159,39 @@ fn get_metadata_folder() -> Result<PathBuf, String> {
 /// Get the user data file path (~/.claude-history-viewer/user-data.json)
 pub(crate) fn get_user_data_path() -> Result<PathBuf, String> {
     Ok(get_metadata_folder()?.join("user-data.json"))
+}
+
+/// The `settings` object of the `user-data.json` at `user_data`; `None` when
+/// the file is missing or unreadable. Read leniently, as the file may be from
+/// another version.
+fn saved_settings_in(user_data: &Path) -> Option<serde_json::Value> {
+    let content = fs::read_to_string(user_data).ok()?;
+    let mut metadata = serde_json::from_str::<serde_json::Value>(&content).ok()?;
+    Some(metadata.get_mut("settings")?.take())
+}
+
+/// The `path` of each custom Claude directory in the `user-data.json` at
+/// `user_data` (any entry with a string `path`); none when there is none.
+pub(crate) fn custom_claude_dirs_in(user_data: &Path) -> Vec<String> {
+    let Some(settings) = saved_settings_in(user_data) else {
+        return Vec::new();
+    };
+    settings
+        .get("customClaudePaths")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("path").and_then(|p| p.as_str()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether desktop live refresh is on in the `user-data.json` at `user_data`:
+/// on unless `settings.liveRefresh` is `false` (#820).
+pub(crate) fn live_refresh_enabled_in(user_data: &Path) -> bool {
+    saved_settings_in(user_data)
+        .and_then(|settings| settings.get("liveRefresh")?.as_bool())
+        .unwrap_or(true)
 }
 
 /// Ensure the metadata folder exists
@@ -134,13 +225,7 @@ pub async fn load_user_metadata(state: State<'_, MetadataState>) -> Result<UserM
 
     // Perform blocking file I/O off the async runtime
     let metadata = tauri::async_runtime::spawn_blocking(move || {
-        if path.exists() {
-            let content = fs::read_to_string(&path)
-                .map_err(|e| format!("Failed to read metadata file: {e}"))?;
-            serde_json::from_str(&content).map_err(|e| format!("Failed to parse metadata: {e}"))
-        } else {
-            Ok(UserMetadata::new())
-        }
+        read_metadata_file(&path)?.map_or_else(|| Ok(UserMetadata::new()), |c| parse_metadata(&c))
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
@@ -153,6 +238,20 @@ pub async fn load_user_metadata(state: State<'_, MetadataState>) -> Result<UserM
     *cached = Some(metadata.clone());
 
     Ok(metadata)
+}
+
+/// The metadata file's text; `None` when there is no file yet. Blocking.
+fn read_metadata_file(path: &Path) -> Result<Option<String>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    fs::read_to_string(path)
+        .map(Some)
+        .map_err(|e| format!("Failed to read metadata file: {e}"))
+}
+
+fn parse_metadata(content: &str) -> Result<UserMetadata, String> {
+    serde_json::from_str(content).map_err(|e| format!("Failed to parse metadata: {e}"))
 }
 
 /// Internal helper to save metadata to disk (blocking)
@@ -181,11 +280,35 @@ pub(crate) fn save_metadata_to_disk(metadata: &UserMetadata) -> Result<(), Strin
 /// Save user metadata to disk with atomic write
 #[tauri::command]
 pub async fn save_user_metadata(
+    app_handle: AppHandle,
     metadata: UserMetadata,
     state: State<'_, MetadataState>,
 ) -> Result<(), String> {
-    mutate_and_save(state.inner(), move |m| *m = metadata).await?;
+    let (_, changed) = mutate_and_save_with(state.inner(), move |current| {
+        let changed = watcher_settings_changed(&current.settings, &metadata.settings);
+        *current = metadata;
+        changed
+    })
+    .await?;
+    refresh_file_watcher(app_handle, changed).await;
     Ok(())
+}
+
+/// Whether a settings change affects the desktop watcher: its Claude roots or
+/// whether live refresh is on.
+fn watcher_settings_changed(old: &UserSettings, new: &UserSettings) -> bool {
+    old.custom_claude_paths != new.custom_claude_paths || old.live_refresh != new.live_refresh
+}
+
+/// Bring the shared desktop watcher up to date after the saved roots or the
+/// live refresh setting change.
+async fn refresh_file_watcher(app_handle: AppHandle, changed: bool) {
+    if !changed {
+        return;
+    }
+    if let Err(error) = super::watcher::sync_desktop_watcher_async(app_handle).await {
+        log::error!("File watcher not updated: {error}");
+    }
 }
 
 /// Update metadata for a specific session
@@ -236,10 +359,18 @@ pub async fn update_project_metadata(
 /// Update global user settings
 #[tauri::command]
 pub async fn update_user_settings(
+    app_handle: AppHandle,
     settings: UserSettings,
     state: State<'_, MetadataState>,
 ) -> Result<UserMetadata, String> {
-    mutate_and_save(state.inner(), move |metadata| metadata.settings = settings).await
+    let (saved, changed) = mutate_and_save_with(state.inner(), move |metadata| {
+        let changed = watcher_settings_changed(&metadata.settings, &settings);
+        metadata.settings = settings;
+        changed
+    })
+    .await?;
+    refresh_file_watcher(app_handle, changed).await;
+    Ok(saved)
 }
 
 /// Check if a project should be hidden based on metadata
@@ -394,6 +525,154 @@ mod tests {
         assert_eq!(on_disk.sessions.len(), N, "disk lost updates");
         let cached = state.metadata.lock().unwrap().clone().unwrap();
         assert_eq!(cached.sessions.len(), N, "cache lost updates");
+    }
+
+    /// The desktop path (Tauri IPC → `update_session_metadata`) keeps a
+    /// favourite's `ref` on disk and in what it returns (plan T7, A2).
+    #[test]
+    fn session_update_keeps_the_favourite_ref() {
+        let (_guard, _temp) = setup_test_env();
+        let state = MetadataState::default();
+        // The shape the frontend sends over IPC.
+        let update: SessionMetadata = serde_json::from_value(serde_json::json!({
+            "starred": true,
+            "ref": { "provider": "claude", "filePath": "/p/a/s1.jsonl", "sessionId": "s1" }
+        }))
+        .unwrap();
+
+        let returned = tauri::async_runtime::block_on(update_session_metadata_in(
+            &state,
+            "s1".to_string(),
+            update,
+        ))
+        .unwrap();
+        let returned_ref = returned.sessions["s1"].session_ref.clone().unwrap();
+        assert_eq!(returned_ref.file_path, "/p/a/s1.jsonl");
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(get_user_data_path().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(raw["sessions"]["s1"]["ref"]["filePath"], "/p/a/s1.jsonl");
+        assert_eq!(raw["sessions"]["s1"]["ref"]["provider"], "claude");
+    }
+
+    /// Issue #656: every window hears of each save, in the order the saves
+    /// were made, with what was saved; a failed save announces nothing.
+    #[test]
+    #[serial_test::serial]
+    fn each_save_is_announced_in_order_with_the_saved_metadata() {
+        let home = crate::test_utils::SandboxHome::new();
+        let state = MetadataState::default();
+        let heard = std::sync::Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = std::sync::Arc::clone(&heard);
+        state.observe_saves(move |metadata| {
+            let mut ids: Vec<String> = metadata.sessions.keys().cloned().collect();
+            ids.sort();
+            sink.lock().unwrap().push(ids);
+        });
+        for id in ["a", "b"] {
+            let update = SessionMetadata {
+                custom_name: Some(id.to_string()),
+                ..Default::default()
+            };
+            tauri::async_runtime::block_on(update_session_metadata_in(
+                &state,
+                id.to_string(),
+                update,
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            *heard.lock().unwrap(),
+            vec![
+                vec!["a".to_string()],
+                vec!["a".to_string(), "b".to_string()]
+            ]
+        );
+
+        // The metadata folder is a file: the save fails and nobody hears of it.
+        let folder = home.path().join(".claude-history-viewer");
+        fs::remove_dir_all(&folder).unwrap();
+        fs::write(&folder, b"not a folder").unwrap();
+        let failed = tauri::async_runtime::block_on(update_session_metadata_in(
+            &state,
+            "c".to_string(),
+            SessionMetadata::default(),
+        ));
+        assert!(failed.is_err());
+        assert_eq!(heard.lock().unwrap().len(), 2);
+    }
+
+    /// Issue #829: every save carries a higher revision than the one before,
+    /// also when the caller's whole copy (`save_user_metadata`) is older.
+    #[test]
+    #[serial_test::serial]
+    fn each_save_bumps_the_revision() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let state = MetadataState::default();
+        let save = |mutate: Box<dyn FnOnce(&mut UserMetadata) + Send>| {
+            tauri::async_runtime::block_on(mutate_and_save(&state, mutate))
+                .unwrap()
+                .revision
+        };
+        assert_eq!(save(Box::new(|m| m.settings.live_refresh = Some(false))), 1);
+        let stale = UserMetadata::new();
+        assert_eq!(save(Box::new(move |m| *m = stale)), 2);
+        assert_eq!(save(Box::new(|_| {})), 3);
+    }
+
+    /// Issue #829: a save before any load (the `WebUI` server after a restart)
+    /// builds on the file, keeping its records and moving its revision on.
+    #[test]
+    #[serial_test::serial]
+    fn a_save_before_any_load_builds_on_the_file() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let mut on_disk = UserMetadata::new();
+        on_disk.revision = 20;
+        on_disk.get_session_mut("kept").custom_name = Some("kept".to_string());
+        save_metadata_to_disk(&on_disk).unwrap();
+
+        let state = MetadataState::default();
+        let update = SessionMetadata {
+            custom_name: Some("new".to_string()),
+            ..Default::default()
+        };
+        let saved = tauri::async_runtime::block_on(update_session_metadata_in(
+            &state,
+            "new".to_string(),
+            update,
+        ))
+        .unwrap();
+        assert_eq!(saved.revision, 21);
+        assert!(saved.get_session("kept").is_some());
+        assert!(saved.get_session("new").is_some());
+    }
+
+    /// A file that cannot be read fails a save made before any load instead
+    /// of being replaced by a copy holding only that save.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_save_before_any_load_keeps_a_file_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _home = crate::test_utils::SandboxHome::new();
+        let mut on_disk = UserMetadata::new();
+        on_disk.get_session_mut("kept").custom_name = Some("kept".to_string());
+        save_metadata_to_disk(&on_disk).unwrap();
+        let path = get_user_data_path().unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let state = MetadataState::default();
+        let result = tauri::async_runtime::block_on(update_session_metadata_in(
+            &state,
+            "new".to_string(),
+            SessionMetadata::default(),
+        ));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(result.is_err());
+        let kept: UserMetadata = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(kept.get_session("kept").is_some());
     }
 
     #[test]

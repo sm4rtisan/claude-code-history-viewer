@@ -48,6 +48,31 @@ describe("model-pricing.json", () => {
     }
   });
 
+  it("earlierRates are ISO dates in strictly ascending order, each a full rate set", () => {
+    const isCalendarDate = (value: string) =>
+      ISO_DATE.test(value) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
+    let periodic = 0;
+
+    for (const [key, entry] of Object.entries(pricingTable.models)) {
+      if (!("earlierRates" in entry)) continue;
+      const periods = entry.earlierRates as (ModelPricing & { until: string })[];
+      expect(Array.isArray(periods) && periods.length > 0, `${key}.earlierRates is a non-empty list`).toBe(true);
+      periodic += 1;
+
+      let previous = "";
+      for (const [index, period] of periods.entries()) {
+        const path = `${key}.earlierRates[${index}]`;
+        expect(isCalendarDate(period.until), `${path}.until is an ISO calendar date`).toBe(true);
+        expect(period.until > previous, `${path}.until is after the previous period's`).toBe(true);
+        previous = period.until;
+        expect(period, `${path} must not nest earlierRates`).not.toHaveProperty("earlierRates");
+        expect(period.minContextTokens, `${path} is a base rate set`).toBeUndefined();
+        expectTier(period, path);
+      }
+    }
+    expect(periodic, "the table has entries with earlier periods").toBeGreaterThan(0);
+  });
+
   it("every replacedBy points at a priced, non-retired model", () => {
     for (const [key, entry] of Object.entries(pricingTable.models)) {
       if (!("replacedBy" in entry)) continue;
@@ -57,9 +82,23 @@ describe("model-pricing.json", () => {
     }
   });
 
+  it("every routedTo belongs to a retirement and points at a priced, non-retired model", () => {
+    let routed = 0;
+    for (const [key, entry] of Object.entries(pricingTable.models)) {
+      if (!("routedTo" in entry)) continue;
+      routed += 1;
+      expect("deprecatedAt" in entry, `${key}.routedTo without deprecatedAt`).toBe(true);
+      const target = pricingTable.models[entry.routedTo as keyof typeof pricingTable.models];
+      expect(target, `${key}.routedTo → ${entry.routedTo}`).toBeDefined();
+      expect("deprecatedAt" in target, `${key} is routed to a retired model`).toBe(false);
+    }
+    expect(routed, "the table has rerouted retirements").toBeGreaterThan(0);
+  });
+
   it("keeps aliases in sync with the model they point at", () => {
     const { models } = pricingTable;
-    const rates = (entry: ModelPricing) => JSON.stringify([entry.input, entry.output, entry.cacheRead, entry.cacheWrite, entry.contextTiers]);
+    const rates = (entry: ModelPricing & { earlierRates?: unknown }) =>
+      JSON.stringify([entry.input, entry.output, entry.cacheRead, entry.cacheWrite, entry.contextTiers, entry.earlierRates]);
     expect(rates(models["gpt-daybreak-blue-latest"])).toBe(rates(models["gpt-5.6-sol"]));
     expect(rates(models["gpt-daybreak-red-latest"])).toBe(rates(models["gpt-5.6-cyber"]));
     expect(rates(models["grok-build-latest"])).toBe(rates(models["grok-4.5"]));

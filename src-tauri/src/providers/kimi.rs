@@ -1,4 +1,7 @@
+use super::scan_report::ScanReport;
+use super::search_hits::{by_timestamp, RankedHits};
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::utils::{
     build_provider_message, detect_git_worktree_info, is_symlink,
@@ -100,16 +103,25 @@ fn has_any_loadable_session(sessions_root: &Path) -> bool {
         };
         sessions
             .flatten()
-            .any(|session| extract_session_info(&session.path()).is_some())
+            .any(|session| extract_session_info(&session.path(), &ScanReport::default()).is_some())
     })
 }
 
 pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, String> {
+    scan_projects_from_path_reporting(base_path, &ScanReport::default())
+}
+
+/// [`scan_projects_from_path`], recording in `report` the session
+/// directories and files it could not read.
+fn scan_projects_from_path_reporting(
+    base_path: &str,
+    report: &ScanReport,
+) -> Result<Vec<ClaudeProject>, String> {
     crate::utils::require_absolute_path(base_path, "Kimi base path")?;
     let base = Path::new(base_path);
     let sessions_root = base.join(SESSIONS_DIR);
 
-    if is_symlink(&sessions_root) || !sessions_root.is_dir() {
+    if is_symlink(&sessions_root) || !report.is_dir(&sessions_root) {
         return Ok(Vec::new());
     }
 
@@ -144,7 +156,7 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
             {
                 continue;
             }
-            if let Some(info) = extract_session_info(&session_entry.path()) {
+            if let Some(info) = extract_session_info(&session_entry.path(), report) {
                 infos.push(info);
             }
         }
@@ -193,38 +205,62 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
 }
 
 pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
+    scan_projects_reporting(&ScanReport::default())
+}
+
+/// [`scan_projects`] over both stores, recording in `report` what it could
+/// not read.
+pub(crate) fn scan_projects_reporting(report: &ScanReport) -> Result<Vec<ClaudeProject>, String> {
     match get_base_path() {
         Some(base) => {
-            let mut projects = scan_projects_from_path(&base)?;
+            let mut projects = scan_projects_from_path_reporting(&base, report)?;
             // Kimi-code workspaces coexist with the old CLI's sessions;
             // re-sort the merged list so both stores interleave by
             // last_modified instead of kimi-code always trailing.
-            projects.extend(super::kimi_code::scan_projects());
+            projects.extend(super::kimi_code::scan_projects_reporting(report));
             projects.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
             Ok(projects)
         }
         // A kimi-code-only install still surfaces through this provider.
-        None => Ok(super::kimi_code::scan_projects()),
+        None => Ok(super::kimi_code::scan_projects_reporting(report)),
     }
 }
 
 pub fn load_sessions(
     project_path: &str,
-    exclude_sidechain: bool,
+    _exclude_sidechain: bool,
+) -> Result<Vec<ClaudeSession>, String> {
+    load_sessions_reporting(project_path, &ScanReport::default())
+}
+
+/// [`load_sessions`], recording in `report` what it could not read.
+pub(crate) fn load_sessions_reporting(
+    project_path: &str,
+    report: &ScanReport,
 ) -> Result<Vec<ClaudeSession>, String> {
     // Kimi-code workspace paths carry the `kimi-code://` scheme and route
     // to the wire-based loader; everything else is the old CLI layout.
     if let Some(workspace) = project_path.strip_prefix(super::kimi_code::SCHEME) {
-        return super::kimi_code::load_sessions(workspace);
+        return super::kimi_code::load_sessions_reporting(workspace, report);
     }
     let base = get_base_path().ok_or("Kimi base path not found")?;
-    load_sessions_from_base_path(&base, project_path, exclude_sidechain)
+    load_sessions_from_base_path_reporting(&base, project_path, report)
 }
 
 pub fn load_sessions_from_base_path(
     base_path: &str,
     project_path: &str,
     _exclude_sidechain: bool,
+) -> Result<Vec<ClaudeSession>, String> {
+    load_sessions_from_base_path_reporting(base_path, project_path, &ScanReport::default())
+}
+
+/// [`load_sessions_from_base_path`], recording in `report` the session
+/// directories and files it could not read.
+fn load_sessions_from_base_path_reporting(
+    base_path: &str,
+    project_path: &str,
+    report: &ScanReport,
 ) -> Result<Vec<ClaudeSession>, String> {
     crate::utils::require_absolute_path(base_path, "Kimi base path")?;
     let base = Path::new(base_path);
@@ -252,7 +288,7 @@ pub fn load_sessions_from_base_path(
         }
 
         let session_dir = entry.path();
-        let Some(info) = extract_session_info(&session_dir) else {
+        let Some(info) = extract_session_info(&session_dir, report) else {
             continue;
         };
         let project_name = info
@@ -284,6 +320,12 @@ pub fn load_sessions_from_base_path(
     Ok(sessions)
 }
 
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    let dir = message_dir(&get_base_path()?, session_path).ok()?;
+    Version::file(dir.join(CONTEXT_FILE))?.optional(dir.join(WIRE_FILE))
+}
+
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     // Session dirs under the kimi-code store route to the wire loader.
     if super::kimi_code::owns_session_path(session_path) {
@@ -293,10 +335,7 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     load_messages_from_base_path(&base, session_path)
 }
 
-pub fn load_messages_from_base_path(
-    base_path: &str,
-    session_path: &str,
-) -> Result<Vec<ClaudeMessage>, String> {
+fn message_dir(base_path: &str, session_path: &str) -> Result<PathBuf, String> {
     crate::utils::require_absolute_path(base_path, "Kimi base path")?;
     let base = Path::new(base_path);
     let session_dir = PathBuf::from(session_path);
@@ -307,7 +346,14 @@ pub fn load_messages_from_base_path(
     if is_symlink(&session_dir) || !session_dir.is_dir() {
         return Err("Kimi session path is not a directory".to_string());
     }
+    Ok(session_dir)
+}
 
+pub fn load_messages_from_base_path(
+    base_path: &str,
+    session_path: &str,
+) -> Result<Vec<ClaudeMessage>, String> {
+    let session_dir = message_dir(base_path, session_path)?;
     let session_id = session_dir
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -336,16 +382,24 @@ pub fn load_messages_from_base_path(
 }
 
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     // Both stores are one provider in the UI, so each gets the full `limit`
     // and they compete on recency. Handing kimi-code only the legacy store's
     // leftovers starved it outright once `~/.kimi` filled the page. Mirrors
     // the merge in `scan_projects`.
     let mut results = match get_base_path() {
-        Some(base) => search_from_base_path(&base, query, limit)?,
+        Some(base) => search_filtered(&base, query, limit, filters)?,
         None => Vec::new(),
     };
-    results.extend(super::kimi_code::search(query, limit));
-    results.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    results.extend(super::kimi_code::search_with_filters(query, limit, filters));
+    by_timestamp(&mut results);
     results.truncate(limit);
     Ok(results)
 }
@@ -355,18 +409,31 @@ pub fn search_from_base_path(
     query: &str,
     limit: usize,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    search_filtered(base_path, query, limit, &SearchFilters::unrestricted())
+}
+
+fn search_filtered(
+    base_path: &str,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let query_lower = query.to_lowercase();
-    let mut results = Vec::new();
+    let mut results = RankedHits::new(limit, filters, by_timestamp);
 
     for project in scan_projects_from_path(base_path)? {
+        if !filters.matches_project(Some(&project.path), Some(&project.name)) {
+            continue;
+        }
         for session in load_sessions_from_base_path(base_path, &project.path, false)? {
             for mut message in load_messages_from_base_path(base_path, &session.file_path)? {
                 if let Some(content) = &message.content {
                     if search_json_value_case_insensitive(content, &query_lower) {
                         message.project_name = Some(project.name.clone());
+                        message.project_path = Some(project.path.clone());
                         results.push(message);
-                        if results.len() >= limit {
-                            return Ok(results);
+                        if results.source_full() {
+                            return Ok(results.into_candidates());
                         }
                     }
                 }
@@ -374,10 +441,10 @@ pub fn search_from_base_path(
         }
     }
 
-    Ok(results)
+    Ok(results.into_candidates())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SessionInfo {
     session_id: String,
     cwd: Option<String>,
@@ -389,12 +456,31 @@ struct SessionInfo {
     summary: Option<String>,
 }
 
-fn extract_session_info(session_dir: &Path) -> Option<SessionInfo> {
-    if is_symlink(session_dir) || !session_dir.is_dir() {
+/// A session directory's listing metadata. A context file that cannot be
+/// read is recorded in `report`.
+fn extract_session_info(session_dir: &Path, report: &ScanReport) -> Option<SessionInfo> {
+    use super::message_source::Version;
+    super::summary_cache::read(
+        PROVIDER_ID,
+        session_dir,
+        || {
+            if is_symlink(session_dir) || !report.is_empty() {
+                return None;
+            }
+            Version::file(session_dir.join(CONTEXT_FILE))?
+                .optional(session_dir.join(WIRE_FILE))?
+                .optional(session_dir.join(STATE_FILE))
+        },
+        || read_session_info(session_dir, report),
+    )
+}
+
+fn read_session_info(session_dir: &Path, report: &ScanReport) -> Option<SessionInfo> {
+    if is_symlink(session_dir) || !report.is_dir(session_dir) {
         return None;
     }
     let context_path = session_dir.join(CONTEXT_FILE);
-    if is_symlink(&context_path) || !context_path.is_file() {
+    if is_symlink(&context_path) || !report.is_file(&context_path) {
         return None;
     }
 
@@ -412,7 +498,7 @@ fn extract_session_info(session_dir: &Path) -> Option<SessionInfo> {
     let mut message_count = 0usize;
     let mut has_tool_use = false;
 
-    let values = read_jsonl_values(&context_path).ok()?;
+    let values = report.read(&context_path, read_jsonl_values(&context_path))?;
     for value in values {
         let role = value.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "_system_prompt" && cwd.is_none() {
@@ -951,6 +1037,67 @@ mod tests {
 
         let results = search("needle", 10).expect("search succeeds");
         assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn search_hits_carry_the_scanned_project_path_across_both_stores() {
+        let temp = TempDir::new().unwrap();
+        let legacy = temp.path().join(".kimi");
+        let code = temp.path().join(".kimi-code");
+        // Two legacy projects whose cwds share the leaf name `app`.
+        for (project, session, cwd) in [
+            ("proj_a", "sess_a", "work/client-a/app"),
+            ("proj_b", "sess_b", "work/client-b/app"),
+        ] {
+            let session_dir = legacy.join(SESSIONS_DIR).join(project).join(session);
+            fs::create_dir_all(&session_dir).unwrap();
+            let system = serde_json::json!({
+                "role": "_system_prompt",
+                "content": format!(
+                    "The current working directory is `{}`.",
+                    crate::test_utils::abs(cwd)
+                ),
+            });
+            let user = serde_json::json!({ "role": "user", "content": "needle" });
+            fs::write(session_dir.join(CONTEXT_FILE), format!("{system}\n{user}")).unwrap();
+        }
+        write_code_session(
+            &code,
+            "wd_demo",
+            "session_code",
+            "needle",
+            1_786_959_458_516,
+        );
+
+        let _share = EnvVarGuard::remove("KIMI_SHARE_DIR");
+        let _home = EnvVarGuard::set("KIMI_HOME", legacy.as_os_str().to_owned());
+        let _code_home = EnvVarGuard::set("KIMI_CODE_HOME", code.as_os_str().to_owned());
+
+        let projects = scan_projects().expect("scan succeeds");
+        assert_eq!(projects.len(), 3);
+        let app_paths: Vec<&str> = projects
+            .iter()
+            .filter(|p| p.name == "app")
+            .map(|p| p.path.as_str())
+            .collect();
+        assert_eq!(app_paths.len(), 2);
+        assert_ne!(app_paths[0], app_paths[1]);
+        let mut session_project = std::collections::HashMap::new();
+        for project in &projects {
+            for session in load_sessions(&project.path, false).expect("sessions load") {
+                session_project.insert(session.actual_session_id, project.path.clone());
+            }
+        }
+
+        let results = search("needle", 10).expect("search succeeds");
+        assert_eq!(results.len(), 3);
+        for hit in &results {
+            let expected = session_project
+                .get(&hit.session_id)
+                .expect("scanned session");
+            assert_eq!(hit.project_path.as_ref(), Some(expected));
+        }
     }
 
     #[test]

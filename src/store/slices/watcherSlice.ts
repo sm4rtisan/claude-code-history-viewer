@@ -6,7 +6,10 @@
 
 import type { StateCreator } from "zustand";
 import type { FullAppStore } from "./types";
-import { AppErrorType } from "../../types";
+import { ownWork } from "@/navigation/ownership";
+import { toast } from "sonner";
+import i18n from "../../i18n";
+import { errorDetail } from "@/utils/errorDetail";
 
 // ============================================================================
 // State Interface
@@ -20,11 +23,14 @@ export interface WatcherSliceState {
 
 export interface WatcherSliceActions {
   setWatcherEnabled: (enabled: boolean) => void;
+  cancelPendingWatcherRefreshes: () => void;
+  captureDeferredRefresh: (sessionPath: string) => (() => void) | undefined;
   markProjectUpdated: (projectPath: string) => void;
   triggerProjectRefresh: (projectPath: string) => Promise<void>;
   triggerSessionRefresh: (
     projectPath: string,
-    sessionPath: string
+    sessionPath: string,
+    journalAgeMs?: number
   ) => Promise<void>;
   setActiveSessionNearBottom: (nearBottom: boolean) => void;
 }
@@ -42,6 +48,9 @@ const initialWatcherState: WatcherSliceState = {
 };
 
 const PROJECT_UPDATE_DEBOUNCE_MS = 250;
+// A WAL can grow before commit. Group two 500 ms native event intervals,
+// counting time the observed write has already spent waiting for delivery.
+const JOURNAL_WINDOW_MS = 1000;
 const SESSION_REFRESH_QUIET_MS = 1500;
 const SESSION_REFRESH_MIN_INTERVAL_MS = 5000;
 
@@ -77,11 +86,25 @@ export const createWatcherSlice: StateCreator<
   const projectUpdateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const sessionRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const sessionRefreshInFlight = new Set<string>();
-  const queuedSessionRefreshes = new Map<string, string>();
-  const deferredSessionRefreshes = new Map<string, string>();
+  const queuedSessionRefreshes = new Set<string>();
+  const deferredSessionRefreshes = new Map<string, symbol>();
   const lastSessionRefreshAt = new Map<string, number>();
+  let watchGeneration = 0;
 
-  const scheduleProjectUpdated = (projectPath: string) => {
+  // A native subscription can stop after it has already queued work in
+  // this window. Let running reads finish, but don't start another one.
+  const cancelPendingWatcherRefreshes = () => {
+    watchGeneration++;
+    projectUpdateTimers.forEach((timer) => clearTimeout(timer));
+    projectUpdateTimers.clear();
+    sessionRefreshTimers.forEach((timer) => clearTimeout(timer));
+    sessionRefreshTimers.clear();
+    queuedSessionRefreshes.clear();
+    deferredSessionRefreshes.clear();
+    lastSessionRefreshAt.clear();
+  };
+
+  const scheduleProjectUpdated = (projectPath: string, delay: number) => {
     if (projectUpdateTimers.has(projectPath)) {
       return;
     }
@@ -95,7 +118,7 @@ export const createWatcherSlice: StateCreator<
       // no-op beyond marking the timestamp when `projectPath` isn't the
       // currently selected project, so this is safe to call unconditionally.
       void get().triggerProjectRefresh(projectPath);
-    }, PROJECT_UPDATE_DEBOUNCE_MS);
+    }, delay);
 
     projectUpdateTimers.set(projectPath, timer);
   };
@@ -108,43 +131,41 @@ export const createWatcherSlice: StateCreator<
     }
   };
 
-  const reportRefreshError = (error: unknown) => {
-    get().setError({
-      type: AppErrorType.UNKNOWN,
-      message: `Failed to refresh session: ${String(error)}`,
-    });
+  /**
+   * A refresh's failure is feedback: only while it still owns the place, and
+   * as a notification - the place is one tab's, so never the app's error
+   * screen. (A session or project that is gone is the tab's own notice,
+   * raised by the loaders themselves.)
+   */
+  const reportRefreshError = (owns: () => boolean, error: unknown) => {
+    if (!owns()) return;
+    toast.error(i18n.t("error.refreshFailed", { detail: errorDetail(error) }));
   };
 
   const flushSessionRefresh = async (sessionPath: string) => {
     clearSessionRefreshTimers(sessionPath);
-    const queuedProjectPath = queuedSessionRefreshes.get(sessionPath);
-    if (!queuedProjectPath) {
-      return;
-    }
-
-    queuedSessionRefreshes.delete(sessionPath);
+    if (!queuedSessionRefreshes.delete(sessionPath)) return;
+    const owner = ownWork(get, { context: { sessionPath } });
     try {
-      await runSessionRefresh(queuedProjectPath, sessionPath);
+      await runSessionRefresh(sessionPath);
     } catch (error) {
-      reportRefreshError(error);
+      reportRefreshError(owner.ownsFeedback, error);
     }
   };
 
-  const scheduleSessionRefresh = (projectPath: string, sessionPath: string) => {
-    scheduleProjectUpdated(projectPath);
-
+  const scheduleSessionRefresh = (sessionPath: string) => {
     const selectedSession = get().selectedSession;
     if (!selectedSession || selectedSession.file_path !== sessionPath) {
       return Promise.resolve();
     }
 
     if (get().messages.length > 0 && !get().activeSessionNearBottom) {
-      deferredSessionRefreshes.set(sessionPath, projectPath);
+      deferredSessionRefreshes.set(sessionPath, Symbol());
       clearSessionRefreshTimers(sessionPath);
       return Promise.resolve();
     }
 
-    queuedSessionRefreshes.set(sessionPath, projectPath);
+    queuedSessionRefreshes.add(sessionPath);
     if (sessionRefreshInFlight.has(sessionPath)) {
       return Promise.resolve();
     }
@@ -163,10 +184,11 @@ export const createWatcherSlice: StateCreator<
 
     const quietTimer = setTimeout(() => {
       void (async () => {
+        const owner = ownWork(get, { context: { sessionPath } });
         try {
           await flushSessionRefresh(sessionPath);
         } catch (error) {
-          reportRefreshError(error);
+          reportRefreshError(owner.ownsFeedback, error);
         }
       })();
     }, delay);
@@ -175,12 +197,9 @@ export const createWatcherSlice: StateCreator<
     return Promise.resolve();
   };
 
-  const runSessionRefresh = async (
-    projectPath: string,
-    sessionPath: string
-  ) => {
+  const runSessionRefresh = async (sessionPath: string) => {
     if (sessionRefreshInFlight.has(sessionPath)) {
-      queuedSessionRefreshes.set(sessionPath, projectPath);
+      queuedSessionRefreshes.add(sessionPath);
       return;
     }
 
@@ -190,22 +209,27 @@ export const createWatcherSlice: StateCreator<
     }
 
     sessionRefreshInFlight.add(sessionPath);
+    const generation = watchGeneration;
+    const owner = ownWork(get, { context: { sessionPath } });
 
     try {
-      await get().selectSession(selectedSession);
+      await get().reloadCurrent("watcher");
     } catch (error) {
-      reportRefreshError(error);
+      reportRefreshError(owner.ownsFeedback, error);
     } finally {
-      lastSessionRefreshAt.set(sessionPath, Date.now());
+      if (generation === watchGeneration) {
+        const now = Date.now();
+        // Only the last five seconds can delay another read. Do not keep
+        // every active transcript path for the lifetime of the window.
+        for (const [path, time] of lastSessionRefreshAt) {
+          if (now - time >= SESSION_REFRESH_MIN_INTERVAL_MS) lastSessionRefreshAt.delete(path);
+        }
+        lastSessionRefreshAt.set(sessionPath, now);
+      }
       sessionRefreshInFlight.delete(sessionPath);
 
-      const queuedProjectPath = queuedSessionRefreshes.get(sessionPath);
-      queuedSessionRefreshes.delete(sessionPath);
-      if (
-        queuedProjectPath &&
-        get().selectedSession?.file_path === sessionPath
-      ) {
-        void scheduleSessionRefresh(queuedProjectPath, sessionPath);
+      if (queuedSessionRefreshes.delete(sessionPath)) {
+        void scheduleSessionRefresh(sessionPath);
       }
     }
   };
@@ -213,7 +237,25 @@ export const createWatcherSlice: StateCreator<
   return {
     ...initialWatcherState,
 
-    setWatcherEnabled: (enabled) => set({ watcherEnabled: enabled }),
+    cancelPendingWatcherRefreshes,
+
+    // A jump that reads the newest window can do the deferred refresh itself.
+    // Acknowledge only the event seen before the read. A later write (even
+    // to the same path) still needs its own refresh when the view settles.
+    captureDeferredRefresh: (sessionPath) => {
+      const pending = deferredSessionRefreshes.get(sessionPath);
+      if (!pending) return;
+      return () => {
+        if (deferredSessionRefreshes.get(sessionPath) === pending) {
+          deferredSessionRefreshes.delete(sessionPath);
+        }
+      };
+    },
+
+    setWatcherEnabled: (enabled) => {
+      if (!enabled) cancelPendingWatcherRefreshes();
+      set({ watcherEnabled: enabled });
+    },
 
     setActiveSessionNearBottom: (nearBottom) => {
       if (get().activeSessionNearBottom === nearBottom) {
@@ -230,22 +272,16 @@ export const createWatcherSlice: StateCreator<
       const sessionPath = selectedSession.file_path;
 
       if (!nearBottom) {
-        const queuedProjectPath = queuedSessionRefreshes.get(sessionPath);
-        if (queuedProjectPath) {
-          deferredSessionRefreshes.set(sessionPath, queuedProjectPath);
-          queuedSessionRefreshes.delete(sessionPath);
+        if (queuedSessionRefreshes.delete(sessionPath)) {
+          deferredSessionRefreshes.set(sessionPath, Symbol());
         }
         clearSessionRefreshTimers(sessionPath);
         return;
       }
 
-      const projectPath = deferredSessionRefreshes.get(sessionPath);
-      if (!projectPath) {
-        return;
+      if (deferredSessionRefreshes.delete(sessionPath)) {
+        void scheduleSessionRefresh(sessionPath);
       }
-
-      deferredSessionRefreshes.delete(sessionPath);
-      void scheduleSessionRefresh(projectPath, sessionPath);
     },
 
     markProjectUpdated: (projectPath) =>
@@ -257,15 +293,15 @@ export const createWatcherSlice: StateCreator<
       })),
 
     triggerProjectRefresh: async (projectPath) => {
+      const owner = ownWork(get, { context: { projectPath } });
       try {
         const { selectedProject, reloadProjectSessions } = get();
 
-        // A session file changed, so any Recent Edits result cached for this
-        // project describes the state before that write. The reload below
-        // refreshes the session list but never touches analytics, so without
-        // this the cache — which only started actually hitting once its key
-        // was fixed — would serve pre-edit rows for as long as the project
-        // stays selected, with the header refresh button the only way out.
+        // A session file changed, so the Edits screen's rows for this project
+        // describe the state before that write. The reload below refreshes
+        // the session list but never touches them, so without this the next
+        // visit would serve pre-edit rows for as long as the project stays
+        // selected, with the header refresh button the only way out.
         get().invalidateRecentEdits(projectPath);
 
         // Reload the selected project's sessions, keeping the open session
@@ -277,22 +313,39 @@ export const createWatcherSlice: StateCreator<
           await reloadProjectSessions(selectedProject);
         }
       } catch (error) {
-        get().setError({
-          type: AppErrorType.UNKNOWN,
-          message: `Failed to refresh project: ${String(error)}`,
-        });
+        reportRefreshError(owner.ownsFeedback, error);
       } finally {
         // Always mark as updated regardless of success/failure
         get().markProjectUpdated(projectPath);
       }
     },
 
-    triggerSessionRefresh: async (projectPath, sessionPath) => {
-      const { selectedProject, selectedSession } = get();
-      return scheduleSessionRefresh(
-        resolveWildcard(projectPath, selectedProject?.path),
-        resolveWildcard(sessionPath, selectedSession?.file_path)
-      );
+    triggerSessionRefresh: async (projectPath, sessionPath, journalAgeMs) => {
+      const { selectedProject, selectedSession, watcherEnabled } = get();
+      if (!watcherEnabled) return;
+      // A source-only notification has no project key. Other windows
+      // and sessions the user has already left must not start a refresh.
+      if (!projectPath && (!selectedProject || selectedSession?.file_path !== sessionPath)) return;
+      // A transcript's directory can differ from its logical project
+      // (e.g. Qwen groups encoded directories by cwd). An exact file match
+      // identifies the open project without parsing the log on every write.
+      const project = selectedProject && selectedSession?.file_path === sessionPath
+        ? selectedProject.path
+        : resolveWildcard(projectPath, selectedProject?.path);
+      // Trae stores every thread of one workspace in state.vscdb. Its
+      // event carries the workspace key and sessions append "#<thread>".
+      const currentPath = selectedSession?.file_path;
+      const workspaceWrite = sessionPath === projectPath && projectPath.startsWith("trae://") &&
+        selectedProject?.path === projectPath && currentPath !== undefined && currentPath.startsWith(projectPath + "#");
+      const session = workspaceWrite ? currentPath : resolveWildcard(sessionPath, currentPath);
+      // A late filesystem notification or the periodic check may arrive
+      // after the whole window. Neither should delay a quiet store further.
+      const remaining = session === currentPath && journalAgeMs != null && journalAgeMs >= 0
+        ? Math.max(0, JOURNAL_WINDOW_MS - journalAgeMs) : 0;
+      // Only a new notification dirties the project. The first sets a fixed
+      // deadline so sustained writes cannot starve sidebar updates.
+      scheduleProjectUpdated(project, PROJECT_UPDATE_DEBOUNCE_MS + remaining);
+      return scheduleSessionRefresh(session);
     },
   };
 };

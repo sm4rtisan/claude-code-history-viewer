@@ -68,6 +68,14 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
     home_dir().map(|home| home.join(".config"))
 }
 
+/// Whether this process runs inside a Flatpak sandbox.
+///
+/// Flatpak mounts `/.flatpak-info` into every sandbox; GIO and
+/// xdg-desktop-portal detect the sandbox the same way.
+pub(crate) fn is_flatpak() -> bool {
+    cfg!(target_os = "linux") && Path::new("/.flatpak-info").is_file()
+}
+
 /// Estimated average bytes per JSONL line (used for capacity pre-allocation)
 /// Based on typical Claude message sizes (800-1200 bytes average)
 const ESTIMATED_BYTES_PER_LINE: usize = 500;
@@ -223,12 +231,59 @@ pub fn validate_custom_claude_path(base_path: &Path) -> Result<std::path::PathBu
     Ok(canonical_projects)
 }
 
+/// A character which might be produced by lowercasing another scalar.
+/// U+0130 expands to "i" plus a combining dot. Keep that second code
+/// point on the Unicode path as well.
+pub(crate) fn can_be_lowercase_output(c: char) -> bool {
+    c.is_lowercase() || c == '\u{307}'
+}
+
+/// Non-ASCII scalar values which can produce ASCII under Unicode
+/// lowercasing. U+0130 also produces a combining dot, so use the full
+/// lowercase mapping when this pair might matter.
+pub(crate) const ASCII_LOWERCASE_SOURCES: [(char, &str); 2] = [('i', "İ"), ('k', "\u{212a}")];
+
+pub(crate) fn contains_lowercase(text: &str, query_lower: &str) -> bool {
+    // Avoid rescanning a long query for every small JSON value. A Unicode
+    // lowercase mapping can expand the original UTF-8 representation.
+    if text.len() < query_lower.len() {
+        return !text.is_ascii() && text.to_lowercase().contains(query_lower);
+    }
+    if text.contains(query_lower) {
+        return true;
+    }
+    if !query_lower.chars().any(can_be_lowercase_output) {
+        return false;
+    }
+
+    // A run that lowercasing cannot produce must already occur verbatim,
+    // even in a mixed query such as "문서-Id". Skip folding on a miss.
+    if query_lower
+        .split(can_be_lowercase_output)
+        .find(|part| part.len() >= 3)
+        .is_some_and(|part| !text.contains(part))
+    {
+        return false;
+    }
+
+    // An ASCII query only needs ASCII case mapping, unless e.g. a Kelvin
+    // sign in the text could produce a "k". This also works on UTF-8 logs.
+    if query_lower.is_ascii()
+        && !ASCII_LOWERCASE_SOURCES
+            .iter()
+            .any(|&(letter, source)| query_lower.contains(letter) && text.contains(source))
+    {
+        return text.to_ascii_lowercase().contains(query_lower);
+    }
+    text.to_lowercase().contains(query_lower)
+}
+
 /// Recursively searches JSON string values for a lowercase query.
 ///
 /// `query_lower` must already be lowercased by the caller.
 pub fn search_json_value_case_insensitive(value: &serde_json::Value, query_lower: &str) -> bool {
     match value {
-        serde_json::Value::String(s) => s.to_lowercase().contains(query_lower),
+        serde_json::Value::String(s) => contains_lowercase(s, query_lower),
         serde_json::Value::Array(arr) => arr
             .iter()
             .any(|item| search_json_value_case_insensitive(item, query_lower)),
@@ -245,13 +300,13 @@ pub fn search_json_value_case_insensitive(value: &serde_json::Value, query_lower
 /// `query_lower` must already be lowercased by the caller.
 pub fn search_message_text_case_insensitive(message: &ClaudeMessage, query_lower: &str) -> bool {
     match message.content.as_ref() {
-        Some(Value::String(text)) => text.to_lowercase().contains(query_lower),
+        Some(Value::String(text)) => contains_lowercase(text, query_lower),
         Some(Value::Array(items)) => items.iter().any(|item| {
             item.get("type").and_then(Value::as_str) == Some("text")
                 && item
                     .get("text")
                     .and_then(Value::as_str)
-                    .is_some_and(|text| text.to_lowercase().contains(query_lower))
+                    .is_some_and(|text| contains_lowercase(text, query_lower))
         }),
         _ => false,
     }
@@ -273,6 +328,14 @@ pub fn search_result_priority(message: &ClaudeMessage, query_lower: &str) -> usi
 
 // ===== Git Worktree Detection =====
 
+/// Read `originalPath` from a session storage folder's `sessions-index.json`.
+fn index_original_path(session_storage_path: &str) -> Option<String> {
+    let index_path = Path::new(session_storage_path).join("sessions-index.json");
+    let content = std::fs::read_to_string(index_path).ok()?;
+    let parsed = serde_json::from_str::<serde_json::Value>(&content).ok()?;
+    parsed.get("originalPath")?.as_str().map(str::to_string)
+}
+
 /// Decode Claude session storage path to actual project path
 ///
 /// Claude stores sessions in ~/.claude/projects/ with the project path encoded:
@@ -283,14 +346,9 @@ pub fn search_result_priority(message: &ClaudeMessage, query_lower: &str) -> usi
 /// where the project name itself contains hyphens.
 pub fn decode_project_path(session_storage_path: &str) -> String {
     // 1. Try reading originalPath from sessions-index.json (most reliable)
-    let index_path = Path::new(session_storage_path).join("sessions-index.json");
-    if let Ok(content) = std::fs::read_to_string(&index_path) {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(original) = parsed.get("originalPath").and_then(|v| v.as_str()) {
-                if !original.is_empty() && Path::new(original).is_absolute() {
-                    return original.to_string();
-                }
-            }
+    if let Some(original) = index_original_path(session_storage_path) {
+        if !original.is_empty() && Path::new(&original).is_absolute() {
+            return original;
         }
     }
 
@@ -310,14 +368,8 @@ pub fn decode_project_path(session_storage_path: &str) -> String {
         // the point: on Windows the heuristic would otherwise fabricate
         // `/D--OneDrive/...` (#548).
         if encoded.starts_with('-') {
-            let parts: Vec<&str> = encoded.splitn(4, '-').collect();
-            if parts.len() >= 4 {
-                return format!("/{}/{}/{}", parts[1], parts[2], parts[3]);
-            } else if parts.len() == 3 {
-                return format!("/{}/{}", parts[1], parts[2]);
-            } else if parts.len() == 2 {
-                return format!("/{}", parts[1]);
-            }
+            let parts: Vec<&str> = encoded.splitn(4, '-').skip(1).collect();
+            return format!("/{}", parts.join("/"));
         }
     }
     session_storage_path.to_string()
@@ -338,22 +390,17 @@ pub fn decode_project_path(session_storage_path: &str) -> String {
 pub fn decode_project_path_verified(session_storage_path: &str) -> Option<String> {
     // 1. Prefer originalPath from sessions-index.json, but only if it still
     //    points at an existing directory.
-    let index_path = Path::new(session_storage_path).join("sessions-index.json");
-    if let Ok(content) = std::fs::read_to_string(&index_path) {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(original) = parsed.get("originalPath").and_then(|v| v.as_str()) {
-                let original = original.trim();
-                let candidate = Path::new(original);
-                // Use symlink_metadata (not is_dir, which follows symlinks) so a
-                // symlinked directory is rejected here too, matching the
-                // symlink-blocking policy in decode_with_filesystem_check.
-                let is_real_dir = std::fs::symlink_metadata(candidate)
-                    .map(|m| m.file_type().is_dir())
-                    .unwrap_or(false);
-                if candidate.is_absolute() && is_real_dir {
-                    return Some(original.to_string());
-                }
-            }
+    if let Some(original) = index_original_path(session_storage_path) {
+        let original = original.trim();
+        let candidate = Path::new(original);
+        // Use symlink_metadata (not is_dir, which follows symlinks) so a
+        // symlinked directory is rejected here too, matching the
+        // symlink-blocking policy in decode_with_filesystem_check.
+        let is_real_dir = std::fs::symlink_metadata(candidate)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
+        if candidate.is_absolute() && is_real_dir {
+            return Some(original.to_string());
         }
     }
 
@@ -505,10 +552,24 @@ fn decode_recursive_inner(encoded: &str, base_path: &Path, depth: usize) -> Opti
 /// `/Users/jack/main/.git/worktrees/feature` → `/Users/jack/main/.git`
 fn extract_main_git_dir(gitdir: &str) -> Option<String> {
     const WORKTREES_MARKER: &str = "/.git/worktrees/";
-    if let Some(pos) = gitdir.find(WORKTREES_MARKER) {
-        return Some(format!("{}/.git", &gitdir[..pos]));
-    }
-    None
+    gitdir
+        .find(WORKTREES_MARKER)
+        .map(|pos| format!("{}/.git", &gitdir[..pos]))
+}
+
+/// Parse a linked worktree's `.git` file (`gitdir: <main>/.git/worktrees/<name>`).
+fn linked_worktree_info(git_file: &Path) -> Option<GitInfo> {
+    let content = fs::read_to_string(git_file).ok()?;
+    let gitdir = content.strip_prefix("gitdir: ")?.trim();
+    // /path/to/main/.git/worktrees/branch-name -> /path/to/main/.git
+    let main_git_dir = extract_main_git_dir(gitdir)?;
+    Some(GitInfo {
+        worktree_type: GitWorktreeType::Linked,
+        // /path/to/main/.git -> /path/to/main
+        main_project_path: Path::new(&main_git_dir)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string()),
+    })
 }
 
 /// Detect git worktree information for a project
@@ -525,13 +586,6 @@ pub fn detect_git_worktree_info(project_path: &str) -> Option<GitInfo> {
     let actual_path = decode_project_path(project_path);
     let git_path = Path::new(&actual_path).join(".git");
 
-    if !git_path.exists() {
-        return Some(GitInfo {
-            worktree_type: GitWorktreeType::NotGit,
-            main_project_path: None,
-        });
-    }
-
     if git_path.is_dir() {
         // Main repository
         return Some(GitInfo {
@@ -541,24 +595,8 @@ pub fn detect_git_worktree_info(project_path: &str) -> Option<GitInfo> {
     }
 
     if git_path.is_file() {
-        // Linked worktree - parse .git file content
-        // Content format: "gitdir: /path/to/main/.git/worktrees/branch-name"
-        if let Ok(content) = fs::read_to_string(&git_path) {
-            if let Some(gitdir) = content.strip_prefix("gitdir: ") {
-                let gitdir = gitdir.trim();
-                // /path/to/main/.git/worktrees/branch-name -> /path/to/main/.git
-                if let Some(main_git_dir) = extract_main_git_dir(gitdir) {
-                    // /path/to/main/.git -> /path/to/main
-                    let main_project_path = Path::new(&main_git_dir)
-                        .parent()
-                        .map(|p| p.to_string_lossy().to_string());
-
-                    return Some(GitInfo {
-                        worktree_type: GitWorktreeType::Linked,
-                        main_project_path,
-                    });
-                }
-            }
+        if let Some(info) = linked_worktree_info(&git_path) {
+            return Some(info);
         }
     }
 
@@ -595,6 +633,26 @@ pub fn ms_to_iso(ms: u64) -> String {
     chrono::DateTime::from_timestamp_millis(i64::try_from(ms).unwrap_or(0))
         .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
         .unwrap_or_default()
+}
+
+/// Size rayon's global pool to every core but one, so the full history scan at
+/// launch (and the file watcher's first walk next to it) leaves a core for the
+/// OS and the UI (#819). `RAYON_NUM_THREADS`, when set, still decides.
+pub fn init_global_thread_pool() {
+    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+        return;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    // rayon builds its global pool once per process, eagerly here or on first
+    // use otherwise; if that build fails, every later use panics either way.
+    // Building it here only changes when that happens, so the error is
+    // reported instead of dropped.
+    if let Err(error) = rayon::ThreadPoolBuilder::new()
+        .num_threads(cores.saturating_sub(1).max(1))
+        .build_global()
+    {
+        eprintln!("Could not size the global thread pool: {error}");
+    }
 }
 
 /// Max threads a single provider scanner may use for its per-workspace work.
@@ -657,12 +715,15 @@ pub fn build_provider_message(
 ) -> ClaudeMessage {
     ClaudeMessage {
         uuid,
+        source_execution: None,
+        codex_evidence: None,
         parent_uuid: None,
         session_id: session_id.to_string(),
         timestamp,
         message_type: message_type.to_string(),
         content,
         project_name: None,
+        project_path: None,
         tool_use: None,
         tool_use_result: None,
         is_sidechain: None,
@@ -797,6 +858,128 @@ fn collect_workflow_agent_files(workflows_dir: &Path, files: &mut Vec<std::path:
 mod tests {
     use super::*;
     use crate::test_utils::make_encoded_path;
+
+    #[test]
+    fn search_recognizes_every_character_created_by_lowercasing() {
+        for c in char::MIN..=char::MAX {
+            if c.to_lowercase().ne([c]) {
+                assert!(c.to_lowercase().all(can_be_lowercase_output), "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_accounts_for_all_non_ascii_lowercase_mappings_to_ascii() {
+        let from_unicode = ('\u{80}'..=char::MAX)
+            .flat_map(|source| {
+                source
+                    .to_lowercase()
+                    .filter(char::is_ascii)
+                    .map(move |output| (output, source.to_string()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            from_unicode,
+            ASCII_LOWERCASE_SOURCES.map(|(output, source)| (output, source.to_owned()))
+        );
+    }
+
+    #[test]
+    fn search_ascii_needles_match_lowercasing_for_unicode_text_and_long_runs() {
+        for (text, query) in [
+            ("한글 LoGs and FILE.TXT", "logs"),
+            ("한글 LoGs and FILE.TXT", "file.txt"),
+            ("İndex", "index"),
+            ("İ", "i\u{307}"),
+            ("Ⱥ", "ⱥ"),
+            ("AİBC", "ai"),
+            ("AİBC", "ibc"),
+            ("\u{212a}ELVIN", "kelv"),
+            ("A\u{212a}BⅢ", "akb"),
+            ("fooİ bar", "missing"),
+            ("한글 🚀 한글", "404"),
+            ("aaAAAab", "aaaab"),
+            ("aaAAAaa", "aaaab"),
+            ("x", "long"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                contains_lowercase(text, query),
+                text.to_lowercase().contains(query),
+                "{text:?}/{query:?}"
+            );
+        }
+        for (text, query) in [
+            ("문서-id", "문서-id"),
+            ("문서-Id", "문서-id"),
+            ("X-20491 E", "x-20491 e"),
+            ("로깅 메시지", "메시지 e"),
+            ("PRE\u{212a}-0067", "prek-0067"),
+            ("Aİ-0067", "ai\u{307}-0067"),
+            ("123!!Σ", "123!!σ"),
+            ("ΟΣ-456", "ος-456"),
+        ] {
+            assert_eq!(
+                contains_lowercase(text, query),
+                text.to_lowercase().contains(query),
+                "{text:?}/{query:?}"
+            );
+        }
+        assert!(!contains_lowercase("tiny", &"a".repeat(32_768)));
+        let text = format!("한글-{}X", "a".repeat(1024));
+        for n in [0, 1, 63, 64, 65, 1024] {
+            let prefix = "a".repeat(n);
+            assert!(contains_lowercase(&text, &format!("{prefix}x")));
+            assert!(!contains_lowercase(&text, &format!("{prefix}y")));
+        }
+    }
+
+    #[test]
+    fn search_lowercase_matches_the_unicode_reference() {
+        let texts = [
+            "plain ASCII | ABC | aBcD",
+            "URL/한글-문서 가나다",
+            "Üẞ İSTANBUL ΙΣΣ ΙΣ \u{212a}elvin",
+            "İÉŽ 四字 😀",
+            "ΣΣΣ Σς ςΣ",
+        ];
+        for s in texts {
+            for q in [
+                "",
+                "ABC",
+                "가나다",
+                "URL/한글",
+                "ẞ",
+                "É",
+                "KELVIN",
+                "i",
+                "\u{307}",
+                "σ",
+                "ς",
+                "四",
+                "😀",
+                "문서",
+            ] {
+                let lower = q.to_lowercase();
+                let expected = s.to_lowercase().contains(&lower);
+                let content = serde_json::json!([{"type":"text","text":s}]);
+                let msg = ClaudeMessage {
+                    content: Some(content.clone()),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    search_message_text_case_insensitive(&msg, &lower),
+                    expected,
+                    "{s} {q}"
+                );
+                assert_eq!(
+                    search_json_value_case_insensitive(&content, &lower),
+                    expected,
+                    "{s} {q}"
+                );
+            }
+        }
+    }
 
     // ===== par_map_bounded Tests =====
 

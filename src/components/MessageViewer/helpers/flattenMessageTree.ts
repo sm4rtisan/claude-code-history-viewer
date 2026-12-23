@@ -18,6 +18,7 @@ import type {
 } from "../types";
 
 interface GroupContext {
+  groupLeaderByUuid: ReadonlyMap<string, string>;
   agentTaskGroups: Map<string, AgentTaskGroupResult>;
   agentTaskMemberUuids: Set<string>;
   agentProgressGroups: Map<string, AgentProgressGroupResult>;
@@ -28,7 +29,7 @@ interface GroupContext {
 import { getParentUuid } from "./messageHelpers";
 import { getAgentIdFromProgress } from "./agentProgressHelpers";
 import { extractClaudeMessageContent } from "../../../utils/messageUtils";
-import { isSameDay } from "../../../utils/time";
+import { isSameLocalDay } from "@/lib/format/date";
 
 interface FlattenOptions {
   messages: ClaudeMessage[];
@@ -105,6 +106,25 @@ function mergeCommandOutputMessages(messages: ClaudeMessage[]): ClaudeMessage[] 
     .map(msg => uuidMap.get(msg.uuid) || msg);
 }
 
+// Amazon Q and Kiro timestamp the prompt but often omit the reply time.
+// Use the preceding time only for stable ordering. Keep the source untouched
+// so that display, export and time gaps never invent a timestamp.
+function chronological(messages: ClaudeMessage[]): ClaudeMessage[] {
+  if (messages.length < 2) return messages;
+  let time = Number.MIN_SAFE_INTEGER;
+  let ordered = true;
+  const keyed = messages.map((message) => {
+    const parsed = Date.parse(message.timestamp);
+    if (Number.isFinite(parsed)) {
+      if (parsed < time) ordered = false;
+      time = parsed;
+    }
+    return { message, time };
+  });
+  if (ordered) return messages;
+  return keyed.sort((a, b) => a.time - b.time).map((row) => row.message);
+}
+
 /**
  * Flatten message tree using DFS traversal while preserving depth.
  * Also attaches group information for agent tasks and progress.
@@ -144,22 +164,22 @@ export function flattenMessageTree({
     childrenMap.get(parentUuid)!.push(msg);
   });
 
-  // Sort children by timestamp for each parent to ensure chronological order
-  const sortByTimestamp = (a: ClaudeMessage, b: ClaudeMessage): number => {
-    const timeA = a.timestamp ? new Date(a.timestamp).getTime() : 0;
-    const timeB = b.timestamp ? new Date(b.timestamp).getTime() : 0;
-    return timeA - timeB;
-  };
-
-  for (const children of childrenMap.values()) {
-    children.sort(sortByTimestamp);
+  for (const [parent, children] of childrenMap) {
+    childrenMap.set(parent, chronological(children));
   }
 
   // Get root messages (no parent) - already sorted by timestamp
   const rootMessages = childrenMap.get(null) ?? [];
 
   // Build group context
+  const groupLeaderByUuid = new Map<string, string>();
+  for (const family of [agentTaskGroups, agentProgressGroups, taskOperationGroups]) {
+    for (const [leader, group] of family) for (const uuid of group.messageUuids) {
+      if (uuid !== leader && !groupLeaderByUuid.has(uuid)) groupLeaderByUuid.set(uuid, leader);
+    }
+  }
   const groups: GroupContext = {
+    groupLeaderByUuid,
     agentTaskGroups,
     agentTaskMemberUuids,
     agentProgressGroups,
@@ -174,7 +194,7 @@ export function flattenMessageTree({
   // on how the caller happened to assemble the array.
   if (rootMessages.length === 0) {
     return flattenWithPlaceholders(
-      [...processedMessages].sort(sortByTimestamp),
+      chronological(processedMessages),
       hiddenSet,
       groups
     );
@@ -184,29 +204,30 @@ export function flattenMessageTree({
   const orderedMessages: ClaudeMessage[] = [];
   const visited = new Set<string>();
 
-  function traverse(message: ClaudeMessage, skipDueToHiddenParent = false): void {
-    if (visited.has(message.uuid)) {
-      if (import.meta.env.DEV) {
-        console.warn(`Circular reference detected for message: ${message.uuid}`);
+  function traverse(root: ClaudeMessage): void {
+    // Keep conversation depth off the call stack. Reverse-push sorted siblings
+    // so the LIFO worklist preserves recursive preorder, including timestamp ties.
+    const pending = [{ message: root, isHiddenByParent: false }];
+    while (pending.length > 0) {
+      const { message, isHiddenByParent } = pending.pop()!;
+      if (visited.has(message.uuid)) {
+        if (import.meta.env.DEV) {
+          console.warn(`Circular reference detected for message: ${message.uuid}`);
+        }
+        continue;
       }
-      return;
-    }
 
-    visited.add(message.uuid);
+      visited.add(message.uuid);
+      if (!isHiddenByParent) {
+        orderedMessages.push(message);
+      }
 
-    // Track if this message should be skipped due to hidden parent
-    const isHiddenByParent = skipDueToHiddenParent;
-
-    // Add message to ordered list (we'll filter later)
-    if (!isHiddenByParent) {
-      orderedMessages.push(message);
-    }
-
-    // Traverse children (skip children if this message is hidden)
-    const isHidden = hiddenSet.has(message.uuid) || isHiddenByParent;
-    const children = childrenMap.get(message.uuid) ?? [];
-    for (const child of children) {
-      traverse(child, isHidden);
+      // Hidden descendants still count as visited for partial-window recovery.
+      const isHidden = hiddenSet.has(message.uuid) || isHiddenByParent;
+      const children = childrenMap.get(message.uuid) ?? [];
+      for (let index = children.length - 1; index >= 0; index--) {
+        pending.push({ message: children[index]!, isHiddenByParent: isHidden });
+      }
     }
   }
 
@@ -242,7 +263,7 @@ export function flattenMessageTree({
       );
     }
     return flattenWithPlaceholders(
-      [...processedMessages].sort(sortByTimestamp),
+      chronological(processedMessages),
       hiddenSet,
       groups
     );
@@ -275,7 +296,7 @@ function maybeDateDivider(
   }
 
   // Insert divider when date changes
-  if (!isSameDay(lastTimestamp, message.timestamp)) {
+  if (!isSameLocalDay(lastTimestamp, message.timestamp)) {
     return {
       type: "date-divider",
       timestamp: message.timestamp,
@@ -445,6 +466,7 @@ function createFlattenedMessage(
 
   return {
     type: "message",
+    ...(groups.groupLeaderByUuid.has(message.uuid) ? { groupLeaderUuid: groups.groupLeaderByUuid.get(message.uuid) } : {}),
     message,
     depth,
     originalIndex,
@@ -487,7 +509,8 @@ export function findGroupLeaderIndex(
   uuid: string,
   flattenedMessages: FlattenedMessage[],
   agentTaskGroups: Map<string, AgentTaskGroupResult>,
-  agentProgressGroups: Map<string, AgentProgressGroupResult>
+  agentProgressGroups: Map<string, AgentProgressGroupResult>,
+  taskOperationGroups: Map<string, TaskOperationGroupResult> = new Map()
 ): number | null {
   // Check if this UUID belongs to an agent task group
   for (const [leaderId, group] of agentTaskGroups.entries()) {
@@ -501,6 +524,16 @@ export function findGroupLeaderIndex(
 
   // Check if this UUID belongs to an agent progress group
   for (const [leaderId, group] of agentProgressGroups.entries()) {
+    if (group.messageUuids.has(uuid)) {
+      const leaderIndex = flattenedMessages.findIndex(
+        (item) => item.type === "message" && item.message.uuid === leaderId
+      );
+      return leaderIndex >= 0 ? leaderIndex : null;
+    }
+  }
+
+  // Task Operations renders its non-leader messages as zero-height rows too.
+  for (const [leaderId, group] of taskOperationGroups.entries()) {
     if (group.messageUuids.has(uuid)) {
       const leaderIndex = flattenedMessages.findIndex(
         (item) => item.type === "message" && item.message.uuid === leaderId

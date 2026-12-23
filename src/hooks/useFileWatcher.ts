@@ -7,10 +7,12 @@ type UnlistenFn = () => void;
 /**
  * Event payload structure from Tauri file watcher
  */
-interface FileWatcherEvent {
+export interface FileWatcherEvent {
   projectPath: string;
   sessionPath: string;
   eventType: string;
+  /** Elapsed time at source, only for a nonempty SQLite journal. */
+  journalAgeMs?: number;
 }
 
 /**
@@ -140,7 +142,7 @@ export function useFileWatcher(options: UseFileWatcherOptions = {}): UseFileWatc
         const unlisteners: UnlistenFn[] = [];
 
         const unlistenChanged = await listen<FileWatcherEvent>('session-file-changed', (event) => {
-          createDebouncedCallback(onSessionChanged, event.payload);
+          if (watchVersionRef.current === version) createDebouncedCallback(onSessionChanged, event.payload);
         });
         unlisteners.push(unlistenChanged);
         if (watchVersionRef.current !== version) { unlisteners.forEach((fn) => fn()); return; }
@@ -176,13 +178,14 @@ export function useFileWatcher(options: UseFileWatcherOptions = {}): UseFileWatc
         };
 
         es.addEventListener('session-file-changed', (e: MessageEvent) => {
+          if (watchVersionRef.current !== version) return;
           const event = safeParse(e.data);
           if (event) createDebouncedCallback(onSessionChanged, event);
         });
 
         // Detect permanent disconnection (e.g. 401, server shutdown)
         es.onerror = () => {
-          if (es.readyState === EventSource.CLOSED) {
+          if (watchVersionRef.current === version && es.readyState === EventSource.CLOSED) {
             console.error('SSE connection closed permanently');
             isWatchingRef.current = false;
             setIsWatching(false);

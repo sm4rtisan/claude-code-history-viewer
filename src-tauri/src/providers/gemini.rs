@@ -1,4 +1,6 @@
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
+use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
 use crate::utils::{build_provider_message, search_json_value_case_insensitive};
 use serde_json::Value;
@@ -31,13 +33,22 @@ pub fn get_base_path() -> Option<String> {
 
 /// Scan for all Gemini CLI projects from a specific base path.
 pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, String> {
+    scan_projects_from_path_reporting(base_path, &ScanReport::default())
+}
+
+/// [`scan_projects_from_path`], recording in `report` the project and chat
+/// directories and session files it could not read.
+fn scan_projects_from_path_reporting(
+    base_path: &str,
+    report: &ScanReport,
+) -> Result<Vec<ClaudeProject>, String> {
     crate::utils::require_absolute_path(base_path, "Gemini base path")?;
 
     let tmp_dir = PathBuf::from(base_path).join("tmp");
 
-    let is_real_dir = std::fs::symlink_metadata(&tmp_dir)
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false);
+    let is_real_dir = report
+        .symlink_metadata(&tmp_dir)
+        .is_some_and(|m| m.file_type().is_dir());
     if !is_real_dir {
         return Ok(Vec::new());
     }
@@ -53,12 +64,12 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
         }
 
         let project_dir = entry.path();
-        if !project_dir.is_dir() {
+        if !report.is_dir(&project_dir) {
             continue;
         }
 
         let chats_dir = project_dir.join("chats");
-        if is_symlink(&chats_dir) || !chats_dir.is_dir() {
+        if is_symlink(&chats_dir) || !report.is_dir(&chats_dir) {
             continue;
         }
 
@@ -76,21 +87,19 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
         let mut message_count = 0usize;
         let mut last_modified = String::new();
 
-        if let Ok(entries) = fs::read_dir(&chats_dir) {
-            for chat_entry in entries.flatten() {
-                let path = chat_entry.path();
-                if !is_session_file(&chat_entry) {
+        for chat_entry in report.read_dir(&chats_dir) {
+            let path = chat_entry.path();
+            if !is_session_file(&chat_entry) {
+                continue;
+            }
+            if let Some(meta) = extract_session_metadata(&path, report) {
+                if meta.kind == "subagent" {
                     continue;
                 }
-                if let Some(meta) = extract_session_metadata(&path) {
-                    if meta.kind == "subagent" {
-                        continue;
-                    }
-                    session_count += 1;
-                    message_count += meta.message_count;
-                    if meta.last_updated > last_modified {
-                        last_modified = meta.last_updated;
-                    }
+                session_count += 1;
+                message_count += meta.message_count;
+                if meta.last_updated > last_modified {
+                    last_modified = meta.last_updated;
                 }
             }
         }
@@ -101,7 +110,7 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
 
         projects.push(ClaudeProject {
             name: project_name.clone(),
-            path: format!("gemini://{}", project_dir.to_string_lossy()),
+            path: project_path_for(&project_dir),
             actual_path,
             session_count,
             message_count,
@@ -118,14 +127,28 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
 
 /// Scan for all Gemini CLI projects from the default location.
 pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
+    scan_projects_reporting(&ScanReport::default())
+}
+
+/// [`scan_projects`], recording in `report` what it could not read.
+pub(crate) fn scan_projects_reporting(report: &ScanReport) -> Result<Vec<ClaudeProject>, String> {
     let base = get_base_path().ok_or("Could not determine Gemini base path")?;
-    scan_projects_from_path(&base)
+    scan_projects_from_path_reporting(&base, report)
 }
 
 /// Load sessions for a Gemini project
 pub fn load_sessions(
     project_path: &str,
     _exclude_sidechain: bool,
+) -> Result<Vec<ClaudeSession>, String> {
+    load_sessions_reporting(project_path, &ScanReport::default())
+}
+
+/// [`load_sessions`], recording in `report` the chat directory and session
+/// files it could not read.
+pub(crate) fn load_sessions_reporting(
+    project_path: &str,
+    report: &ScanReport,
 ) -> Result<Vec<ClaudeSession>, String> {
     let dir = project_path
         .strip_prefix("gemini://")
@@ -135,7 +158,7 @@ pub fn load_sessions(
     let project_dir = validate_gemini_path(dir)?;
     let chats_dir = project_dir.join("chats");
 
-    if is_symlink(&chats_dir) || !chats_dir.is_dir() {
+    if is_symlink(&chats_dir) || !report.is_dir(&chats_dir) {
         return Ok(Vec::new());
     }
 
@@ -149,7 +172,7 @@ pub fn load_sessions(
 
     let mut entries: Vec<_> = fs::read_dir(&chats_dir)
         .map_err(|e| format!("Failed to read chats dir: {e}"))?
-        .filter_map(Result::ok)
+        .filter_map(|entry| report.read(&chats_dir, entry))
         .filter(is_session_file)
         .collect();
 
@@ -159,7 +182,7 @@ pub fn load_sessions(
         let path = entry.path();
 
         // W-3: lightweight metadata extraction instead of full file parse
-        let meta = match extract_session_metadata(&path) {
+        let meta = match extract_session_metadata(&path, report) {
             Some(m) => m,
             None => continue,
         };
@@ -211,32 +234,53 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     let data =
         fs::read_to_string(&path).map_err(|e| format!("Failed to read session file: {e}"))?;
 
-    let (record, messages) =
-        parse_gemini_session(&data).ok_or_else(|| "Failed to parse session".to_string())?;
+    decode_session(&data).ok_or_else(|| "Failed to parse session".to_string())
+}
 
+fn decode_session(data: &str) -> Option<Vec<ClaudeMessage>> {
+    let mut messages = Vec::new();
+    let record = visit_gemini_session(data, |msg| {
+        if let Some(message) = convert_gemini_message(&msg, "") {
+            messages.push(message);
+        }
+    })?;
+    // Metadata updates can follow the last message. Use the final id for
+    // every row without keeping the full JSONL syntax tree until EOF.
     let session_id = record
         .get("sessionId")
         .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
-
-    let mut result = Vec::with_capacity(messages.len());
-
-    for msg in &messages {
-        if let Some(claude_msg) = convert_gemini_message(msg, &session_id) {
-            result.push(claude_msg);
-        }
+        .unwrap_or("unknown");
+    for message in &mut messages {
+        session_id.clone_into(&mut message.session_id);
     }
-
-    Ok(result)
+    Some(messages)
 }
 
 /// Search across all Gemini sessions
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
-    let base = get_base_path().ok_or("Could not determine Gemini base path")?;
-    let tmp_dir = PathBuf::from(&base).join("tmp");
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
 
-    if !tmp_dir.is_dir() {
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
+    let base = get_base_path().ok_or("Could not determine Gemini base path")?;
+    search_from_path(&base, query, limit, filters)
+}
+
+/// [`search`] under a specific base path; the counterpart of
+/// [`scan_projects_from_path`], whose project paths the hits carry.
+fn search_from_path(
+    base_path: &str,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
+    let tmp_dir = PathBuf::from(base_path).join("tmp");
+
+    if limit == 0 || !tmp_dir.is_dir() {
         return Ok(Vec::new());
     }
 
@@ -253,13 +297,18 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
             continue;
         }
 
-        let chats_dir = project_entry.path().join("chats");
+        let project_dir = project_entry.path();
+        let chats_dir = project_dir.join("chats");
         if is_symlink(&chats_dir) || !chats_dir.is_dir() {
             continue;
         }
 
         let project_name = project_entry.file_name().to_string_lossy().to_string();
+        let project_path = project_path_for(&project_dir);
 
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
         for chat_entry in fs::read_dir(&chats_dir).into_iter().flatten().flatten() {
             let path = chat_entry.path();
             if !is_session_file(&chat_entry) {
@@ -270,31 +319,41 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
                 Ok(d) => d,
                 Err(_) => continue,
             };
-            let Some((record, msgs)) = parse_gemini_session(&data) else {
-                continue;
-            };
-
-            let kind = record.get("kind").and_then(Value::as_str).unwrap_or("main");
-            if kind == "subagent" {
-                continue;
-            }
-
-            let session_id = record
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-
-            for msg in &msgs {
-                if search_json_value_case_insensitive(msg, &query_lower) {
-                    if let Some(mut claude_msg) = convert_gemini_message(msg, &session_id) {
-                        claude_msg.project_name = Some(project_name.clone());
-                        results.push(claude_msg);
-                        if results.len() >= limit {
-                            return Ok(results);
+            // A late $set can move all earlier messages out of scope.
+            // Keep only enough matching rows to fill the remaining slots,
+            // then commit them together after checking the final metadata.
+            let remaining = limit - results.len();
+            let mut pending = Vec::new();
+            let Some(record) = visit_gemini_session(&data, |msg| {
+                if pending.len() < remaining
+                    && search_json_value_case_insensitive(&msg, &query_lower)
+                {
+                    if let Some(row) = convert_gemini_message(&msg, "") {
+                        if filters.matches_message_fields(&row) {
+                            pending.push(row);
                         }
                     }
                 }
+            }) else {
+                continue;
+            };
+            let session_id = record
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if record.get("kind").and_then(Value::as_str) == Some("subagent")
+                || !filters.matches_session(session_id)
+            {
+                continue;
+            }
+            for mut row in pending {
+                session_id.clone_into(&mut row.session_id);
+                row.project_name = Some(project_name.clone());
+                row.project_path = Some(project_path.clone());
+                results.push(row);
+            }
+            if results.len() == limit {
+                return Ok(results);
             }
         }
     }
@@ -305,6 +364,11 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
 // ============================================================================
 // Path validation & file helpers
 // ============================================================================
+
+/// Opaque project identity of a `tmp/<project>` dir, shared by scan and search.
+fn project_path_for(project_dir: &Path) -> String {
+    format!("gemini://{}", project_dir.to_string_lossy())
+}
 
 /// Resolve and validate that a path is inside `~/.gemini/tmp/`
 fn validate_gemini_path(raw_path: &str) -> Result<PathBuf, String> {
@@ -326,7 +390,7 @@ fn validate_gemini_path(raw_path: &str) -> Result<PathBuf, String> {
 }
 
 /// Validate that `session_path` is a real file inside `~/.gemini/tmp/`
-fn validate_session_path(session_path: &str) -> Result<PathBuf, String> {
+pub(super) fn validate_session_path(session_path: &str) -> Result<PathBuf, String> {
     let path = validate_gemini_path(session_path)?;
 
     if !path.is_file() {
@@ -344,16 +408,33 @@ fn is_session_file(entry: &fs::DirEntry) -> bool {
     }
 
     let path = entry.path();
-    path.is_file()
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with("session-"))
+    path.is_file() && is_session_name(&path)
+}
+
+fn is_session_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("session-"))
         && path.extension().is_some_and(|ext| {
             // Current Gemini CLI writes append-only `.jsonl` logs; older
             // versions wrote monolithic `.json` (issue #348, gemini-cli#23749).
             ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonl")
         })
+}
+
+/// Use the same project key as discovery, including for a removed log.
+pub(crate) fn watch_event(path: &Path) -> Option<(String, String)> {
+    let chats = path.parent()?;
+    if !chats.ends_with("chats") || !is_session_name(path) {
+        return None;
+    }
+    let project = chats.parent()?;
+    project.parent()?.ends_with("tmp").then(|| {
+        (
+            project_path_for(project),
+            path.to_string_lossy().into_owned(),
+        )
+    })
 }
 
 /// Check if a path is a symlink (without following it)
@@ -379,8 +460,8 @@ fn read_project_root(project_dir: &Path) -> Option<String> {
 // Session parsing (handles both on-disk formats)
 // ============================================================================
 
-/// Parse a Gemini session file in either on-disk format and return the merged
-/// session-metadata object plus the ordered message records.
+/// Emit message records in order and return the merged metadata at EOF.
+/// A JSONL record need only stay alive for the duration of its callback.
 ///
 /// Gemini CLI migrated chat recording from a monolithic `.json` object to an
 /// append-only `.jsonl` log (google-gemini/gemini-cli#23749, issue #348):
@@ -393,22 +474,17 @@ fn read_project_root(project_dir: &Path) -> Option<String> {
 ///
 /// The message records share the same shape in both formats, so callers can run
 /// them through `convert_gemini_message` unchanged.
-fn parse_gemini_session(data: &str) -> Option<(Value, Vec<Value>)> {
+fn visit_gemini_session(data: &str, mut emit: impl FnMut(Value)) -> Option<Value> {
     // Legacy monolithic object: parses whole-file and carries a `messages` array.
-    if let Ok(record) = serde_json::from_str::<Value>(data) {
-        if record.get("messages").is_some_and(Value::is_array) {
-            let messages = record
-                .get("messages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            return Some((record, messages));
+    if let Ok(Value::Object(mut record)) = serde_json::from_str::<Value>(data) {
+        if let Some(Value::Array(messages)) = record.remove("messages") {
+            messages.into_iter().for_each(emit);
+            return Some(Value::Object(record));
         }
     }
 
     // JSONL log: classify each line as metadata, metadata-update, or message.
     let mut metadata = serde_json::Map::new();
-    let mut messages: Vec<Value> = Vec::new();
     let mut saw_record = false;
 
     for line in data.lines() {
@@ -446,20 +522,28 @@ fn parse_gemini_session(data: &str) -> Option<(Value, Vec<Value>)> {
         }
 
         if obj.get("id").and_then(Value::as_str).is_some() {
-            messages.push(value);
+            emit(value);
         }
     }
 
     if !saw_record {
         return None;
     }
-    Some((Value::Object(metadata), messages))
+    Some(Value::Object(metadata))
+}
+
+#[cfg(test)]
+fn parse_gemini_session(data: &str) -> Option<(Value, Vec<Value>)> {
+    let mut messages = Vec::new();
+    let metadata = visit_gemini_session(data, |msg| messages.push(msg))?;
+    Some((metadata, messages))
 }
 
 // ============================================================================
 // Lightweight metadata extraction (C-1/W-3)
 // ============================================================================
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SessionMetadata {
     session_id: String,
     kind: String,
@@ -473,10 +557,27 @@ struct SessionMetadata {
 /// Extract metadata fields from a session file.
 /// Note: this reads and parses the full JSON file. The "lightweight" aspect is
 /// that it only inspects top-level fields and message-level `toolCalls` presence,
-/// avoiding per-message content conversion.
-fn extract_session_metadata(path: &Path) -> Option<SessionMetadata> {
-    let data = fs::read_to_string(path).ok()?;
-    let (record, messages) = parse_gemini_session(&data)?;
+/// avoiding per-message content conversion. A file that cannot be read is
+/// recorded in `report`; one that does not parse is not a session.
+fn extract_session_metadata(path: &Path, report: &ScanReport) -> Option<SessionMetadata> {
+    super::summary_cache::file("gemini", path, || read_session_metadata(path, report))
+}
+
+fn read_session_metadata(path: &Path, report: &ScanReport) -> Option<SessionMetadata> {
+    let data = report.read_to_string(path)?;
+    let mut message_count = 0;
+    let mut has_tool_use = false;
+    let mut first_prompt = None;
+    let record = visit_gemini_session(&data, |message| {
+        message_count += 1;
+        has_tool_use |= message
+            .get("toolCalls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if first_prompt.is_none() {
+            first_prompt = user_text(&message).map(|text| summarize(&text));
+        }
+    })?;
 
     let session_id = record
         .get("sessionId")
@@ -502,19 +603,14 @@ fn extract_session_metadata(path: &Path) -> Option<SessionMetadata> {
         .unwrap_or("")
         .to_string();
 
-    let message_count = messages.len();
-
-    // Lightweight check: just see if any message has a non-empty toolCalls array
-    let has_tool_use = messages.iter().any(|m| {
-        m.get("toolCalls")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-    });
-
+    // Gemini CLI writes `summary` only for some sessions; the others are
+    // titled by their first prompt, as other providers' sessions are.
     let summary = record
         .get("summary")
         .and_then(Value::as_str)
-        .map(String::from);
+        .filter(|summary| !summary.trim().is_empty())
+        .map(String::from)
+        .or(first_prompt);
 
     Some(SessionMetadata {
         session_id,
@@ -525,6 +621,42 @@ fn extract_session_metadata(path: &Path) -> Option<SessionMetadata> {
         has_tool_use,
         summary,
     })
+}
+
+/// Longest session title taken from a first prompt.
+const SUMMARY_MAX_CHARS: usize = 80;
+
+/// A nonempty prompt, either a string or text parts.
+fn user_text(message: &Value) -> Option<String> {
+    if message.get("type").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let text = match message.get("content")? {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                part.as_str()
+                    .or_else(|| part.get("text").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Collapse whitespace and clip to the summary length with an ellipsis.
+fn summarize(text: &str) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() > SUMMARY_MAX_CHARS {
+        format!(
+            "{}…",
+            cleaned.chars().take(SUMMARY_MAX_CHARS).collect::<String>()
+        )
+    } else {
+        cleaned
+    }
 }
 
 // ============================================================================
@@ -650,16 +782,17 @@ fn convert_gemini_response(
             // If tool has result, add tool_result block
             if let Some(result) = tc.get("result") {
                 let result_content = extract_tool_result_content(result);
-                let status = tc
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("success");
+                let status = tc.get("status").and_then(Value::as_str).unwrap_or("");
 
                 content_blocks.push(serde_json::json!({
                     "type": "tool_result",
                     "tool_use_id": tool_id,
                     "content": result_content,
-                    "is_error": status == "error"
+                    "is_error": status == "error",
+                    // Only explicit producer success is no-error; absence/unknown are derived.
+                    // https://github.com/google-gemini/gemini-cli/blob/6814e00d6b148c3a1d57244d5d7040f7c541009d/packages/core/src/services/chatRecordingTypes.ts#L54-L60
+                    // https://github.com/google-gemini/gemini-cli/blob/6814e00d6b148c3a1d57244d5d7040f7c541009d/packages/core/src/scheduler/tool-executor.ts#L480-L520
+                    "is_error_source": if status == "success" { "producer" } else { "derived" }
                 }));
             }
 
@@ -1034,6 +1167,100 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn search_applies_final_scope_and_message_filters_before_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_string_lossy();
+        let chats = dir.path().join("tmp/project/chats");
+        fs::create_dir_all(&chats).unwrap();
+        let path = chats.join("session-1.jsonl");
+        let input = [
+            r#"{"sessionId":"first","projectHash":"project","kind":"main"}"#,
+            r#"{"id":"a","type":"user","content":"needle"}"#,
+            r#"{"id":"b","type":"gemini","content":"needle"}"#,
+            r#"{"id":"c","type":"gemini","content":"needle"}"#,
+            r#"{"$set":{"sessionId":"last"}}"#,
+        ]
+        .join("\n");
+        fs::write(&path, &input).unwrap();
+        let search = |session: &str, limit| {
+            let filter = json!({"sessionIds":[session],"messageType":"assistant"});
+            search_from_path(&base, "needle", limit, &SearchFilters::parse(&filter)).unwrap()
+        };
+        assert!(search("first", 1).is_empty());
+        let hits = search("last", 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].uuid, "b");
+        assert_eq!(hits[0].session_id, "last");
+        assert!(search("last", 0).is_empty());
+        fs::write(path, input + "\n" + r#"{"$set":{"kind":"subagent"}}"#).unwrap();
+        assert!(search("last", 1).is_empty());
+    }
+
+    #[test]
+    fn search_hits_carry_scanned_project_path() {
+        let temp = tempfile::TempDir::new().unwrap();
+        for (dir, id) in [("hash-a", "s-a"), ("hash-b", "s-b")] {
+            let chats = temp.path().join("tmp").join(dir).join("chats");
+            fs::create_dir_all(&chats).unwrap();
+            let session = json!({
+                "sessionId": id,
+                "projectHash": dir,
+                "lastUpdated": "2026-03-24T12:05:00Z",
+                "messages": [{"id": "u1", "type": "user", "content": [{"text": "shared needle"}]}]
+            });
+            fs::write(chats.join("session-1.json"), session.to_string()).unwrap();
+        }
+        let base = temp.path().to_string_lossy().to_string();
+
+        let projects = scan_projects_from_path(&base).unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_ne!(projects[0].path, projects[1].path);
+
+        let hits = search_from_path(&base, "needle", 10, &SearchFilters::unrestricted()).unwrap();
+        assert_eq!(hits.len(), 2);
+        for hit in &hits {
+            let dir = if hit.session_id == "s-a" {
+                "hash-a"
+            } else {
+                "hash-b"
+            };
+            let project = projects
+                .iter()
+                .find(|p| p.name == dir)
+                .expect("hit session belongs to a scanned project");
+            assert_eq!(hit.project_path.as_deref(), Some(project.path.as_str()));
+        }
+    }
+
+    #[test]
+    fn late_session_metadata_applies_to_every_message_and_summary() {
+        let data = [
+            r#"{"sessionId":"initial","projectHash":"p","kind":"main"}"#,
+            r#"{"id":"a","type":"user","content":"  "}"#,
+            r#"{"id":"b","type":"user","content":["old",{"text":"prompt"}]}"#,
+            r#"{"id":"c","type":"gemini","content":"response","toolCalls":[{"name":"read"}]}"#,
+            "{bad",
+            r#"{"$rewindTo":"b"}"#,
+            r#"{"$set":{"sessionId":"final","summary":"new title"}}"#,
+        ]
+        .join("\n");
+        let rows = decode_session(&data).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.session_id == "final"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        fs::write(&path, &data).unwrap();
+        let metadata = read_session_metadata(&path, &ScanReport::default()).unwrap();
+        assert_eq!(metadata.message_count, 3);
+        assert!(metadata.has_tool_use);
+        assert_eq!(metadata.session_id, "final");
+        assert_eq!(metadata.summary.as_deref(), Some("new title"));
+        fs::write(&path, data.split(r#"{"$set""#).next().unwrap()).unwrap();
+        let metadata = read_session_metadata(&path, &ScanReport::default()).unwrap();
+        assert_eq!(metadata.summary.as_deref(), Some("old prompt"));
+    }
+
+    #[test]
     fn test_parse_gemini_session_legacy_json() {
         let data = json!({
             "sessionId": "s-legacy",
@@ -1049,6 +1276,10 @@ mod tests {
         .to_string();
 
         let (meta, msgs) = parse_gemini_session(&data).expect("legacy session should parse");
+        assert!(
+            meta.get("messages").is_none(),
+            "do not retain a second transcript"
+        );
         assert_eq!(
             meta.get("sessionId").and_then(Value::as_str),
             Some("s-legacy")
@@ -1107,6 +1338,41 @@ mod tests {
         let (meta, msgs) = parse_gemini_session(data).expect("metadata-only should parse");
         assert_eq!(meta.get("sessionId").and_then(Value::as_str), Some("s5"));
         assert_eq!(msgs, Vec::<serde_json::Value>::new());
+    }
+
+    /// A session without a `summary` is titled by its first prompt; a
+    /// recorded summary still wins.
+    #[test]
+    fn session_title_falls_back_to_the_first_prompt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, summary: Value, prompt: Value| {
+            let path = dir.path().join(name);
+            let session = json!({
+                "sessionId": name, "kind": "main", "summary": summary,
+                "messages": [
+                    {"id": "i1", "type": "info", "content": "Loaded"},
+                    {"id": "u1", "type": "user", "content": prompt},
+                    {"id": "g1", "type": "gemini", "content": "ok"}
+                ]
+            });
+            std::fs::write(&path, session.to_string()).unwrap();
+            extract_session_metadata(&path, &ScanReport::default())
+                .unwrap()
+                .summary
+        };
+        let parts = json!([{"text": "  Fix the\nflaky test  "}]);
+        assert_eq!(
+            write("a.json", Value::Null, parts.clone()).as_deref(),
+            Some("Fix the flaky test")
+        );
+        assert_eq!(
+            write("b.json", json!("Recorded title"), parts).as_deref(),
+            Some("Recorded title")
+        );
+        assert_eq!(
+            write("c.json", Value::Null, json!(["Fix the flaky test"])).as_deref(),
+            Some("Fix the flaky test")
+        );
     }
 
     #[test]
@@ -1625,5 +1891,20 @@ mod tests {
         assert_eq!(arr[0]["type"], "thinking");
         assert_eq!(arr[1]["type"], "text");
         assert_eq!(arr[1]["text"], "Here is my answer.");
+    }
+}
+
+#[cfg(test)]
+mod outcome_preservation_tests {
+    use super::*;
+    #[test]
+    fn producer_outcome_evidence_is_not_fabricated_or_dropped() {
+        let msg = convert_gemini_response(
+            &serde_json::json!({"toolCalls":[{"id":"c","name":"read_file","result":{}}]}),
+            "m",
+            "s",
+            "",
+        );
+        assert_eq!(msg.content.unwrap()[1]["is_error_source"], "derived");
     }
 }

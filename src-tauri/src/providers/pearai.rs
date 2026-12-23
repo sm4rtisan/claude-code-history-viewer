@@ -9,12 +9,19 @@
 //! so would let a Continue user's override dir be scanned twice (once per
 //! provider) and mislabel Continue sessions as `PearAI`. `PearAI` uses
 //! `~/.pearai` exclusively.
+//!
+//! A "`PearAI` Search" (Perplexity) session keeps its conversation in
+//! `perplexityHistory` instead of `history`; the family reader takes
+//! whichever is filled. The `PearAI` agent, a Roo Code fork
+//! (`PearAI.pearai-roo-cline`), is read by [`super::cline`] with the other
+//! Cline-family extensions, including those inside the `PearAI` editor.
 
 use super::continue_dev::{
     base_path_for, detect_for, load_messages_for, load_sessions_for, scan_projects_for, search_for,
     Family,
 };
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 
 pub(crate) const PEARAI: Family = Family {
@@ -55,5 +62,13 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Search across all `PearAI` sessions.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
-    search_for(&PEARAI, query, limit)
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
+    search_for(&PEARAI, query, limit, filters)
 }

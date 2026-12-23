@@ -4,12 +4,25 @@
  * Manages search input state with deferred updates for performance.
  */
 
-import { useState, useEffect, useCallback, useDeferredValue } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useDeferredValue, useRef } from "react";
 import { SEARCH_MIN_CHARS } from "../types";
 
+// A paged find can return thousands of matches for every prefix. Wait for
+// a brief pause between keys without delaying a paste or explicit submit.
+const MIN_PAUSE_MS = 160;
+const MAX_PAUSE_MS = 300;
+const KEY_GRACE_MS = 50;
+const searchable = (value: string) => value.length >= SEARCH_MIN_CHARS ? value : "";
+
 interface UseSearchStateOptions {
+  paged?: boolean;
   onSearchChange: (query: string) => void;
-  sessionId?: string;
+  /**
+   * The transcript the field searches: the open session in the open tab.
+   * When it changes (another session, another tab - even on the same
+   * session) the field starts empty, as the store's find does (T8).
+   */
+  resetKey?: string;
 }
 
 interface UseSearchStateReturn {
@@ -23,48 +36,60 @@ interface UseSearchStateReturn {
 
 export const useSearchState = ({
   onSearchChange,
-  sessionId,
+  resetKey,
+  paged = false,
 }: UseSearchStateOptions): UseSearchStateReturn => {
-  // Optimistic UI: 입력 상태를 별도로 관리
-  const [searchQuery, setSearchQuery] = useState("");
-
-  // useDeferredValue: 검색은 백그라운드에서 처리
-  const deferredSearchQuery = useDeferredValue(searchQuery);
-
-  // 검색 진행 중 여부 (시각적 피드백용)
-  const isSearchPending = searchQuery !== deferredSearchQuery;
-
-  // 입력 핸들러: controlled input으로 상태 업데이트
-  const handleSearchInput = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    setSearchQuery(e.target.value);
+  const [searchQuery, setField] = useState("");
+  const [submitted, setSubmitted] = useState("");
+  const deferredSearchQuery = useDeferredValue(submitted);
+  const isSearchPending = searchable(searchQuery) !== deferredSearchQuery;
+  const lastKey = useRef(-Infinity);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancel = useCallback(() => {
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
   }, []);
 
-  // deferred 값이 변경될 때만 검색 실행
+  const setSearchQuery = useCallback((value: string) => {
+    cancel();
+    setField(value);
+    setSubmitted(searchable(value));
+  }, [cancel]);
+
+  const handleSearchInput = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const value = e.target.value;
+    const now = performance.now();
+    const interval = now - lastKey.current;
+    lastKey.current = now;
+    if (!paged || !searchable(value) || Math.abs(value.length - searchQuery.length) > 1) {
+      setSearchQuery(value);
+      return;
+    }
+    cancel();
+    setField(value);
+    // Allow the next key at the current typing pace. A longer break
+    // starts a new phrase at the shortest delay.
+    const pause = interval > MAX_PAUSE_MS
+      ? MIN_PAUSE_MS
+      : Math.min(MAX_PAUSE_MS, Math.max(MIN_PAUSE_MS, interval + KEY_GRACE_MS));
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      setSubmitted(value);
+    }, pause);
+  }, [cancel, paged, searchQuery, setSearchQuery]);
+
+  const handleClearSearch = useCallback(() => {
+    lastKey.current = -Infinity;
+    setSearchQuery("");
+  }, [setSearchQuery]);
+  useLayoutEffect(() => {
+    handleClearSearch();
+    return cancel;
+  }, [resetKey, handleClearSearch, cancel]);
+
   useEffect(() => {
-    // 빈 문자열이면 검색 초기화
-    if (deferredSearchQuery.length === 0) {
-      onSearchChange("");
-      return;
-    }
-
-    // 최소 글자 수 미만이면 검색하지 않음
-    if (deferredSearchQuery.length < SEARCH_MIN_CHARS) {
-      return;
-    }
-
-    // 최소 글자 수 이상일 때만 검색 실행
     onSearchChange(deferredSearchQuery);
   }, [deferredSearchQuery, onSearchChange]);
-
-  // 세션 변경 시 검색어 초기화
-  useEffect(() => {
-    setSearchQuery("");
-  }, [sessionId]);
-
-  // 검색어 초기화 핸들러
-  const handleClearSearch = useCallback(() => {
-    setSearchQuery("");
-  }, []);
 
   return {
     searchQuery,

@@ -1,24 +1,34 @@
 //! Kilo Code (`~/.local/share/kilo`) — OpenCode-core store.
 //!
-//! Kilo Code left the Cline/Roo fork lineage in May 2026 and now runs on the
-//! OpenCode core: sessions live in a drizzle-managed SQLite database
-//! (`kilo.db`) whose schema and `message`/`part` JSON shapes are identical to
-//! OpenCode's. The reader therefore delegates to the OpenCode provider's
-//! store-parameterized functions and rebrands the `opencode://` scheme to
-//! `kilo://` so the two stores can never cross-reference each other's ids.
+//! Kilo Code now runs on the OpenCode core: sessions live in a
+//! drizzle-managed SQLite database (`kilo.db`) whose schema and
+//! `message`/`part` JSON shapes are identical to OpenCode's. The reader
+//! therefore delegates to the OpenCode provider's store-parameterized
+//! functions and rebrands the `opencode://` scheme to `kilo://` so the two
+//! stores can never cross-reference each other's ids.
 //!
-//! The pre-migration Cline-family store (VS Code
-//! `globalStorage/kilocode.kilo-code`, task index in globalState) is still
-//! read by [`crate::providers::cline`] for installations that never ran
-//! Kilo's own legacy migration; migrated installs keep no task index there,
-//! so the two readers do not double-report the same conversations.
+//! The database is `KILO_DB` when set (an absolute path, or a path under the
+//! data directory), else `kilo.db` in `$XDG_DATA_HOME/kilo` or
+//! `~/.local/share/kilo` (`Kilo-Org/kilocode` `packages/core/src/global.ts`,
+//! `database/database.ts` `path()`).
+//!
+//! The pre-migration Cline-family stores (VS Code
+//! `globalStorage/kilocode.kilo-code`, the old CLI's `~/.kilocode/cli/global`)
+//! are read by [`crate::providers::cline`]. Kilo's VS Code extension copies a
+//! legacy task into `kilo.db` as session `ses_migrated_…` with the task id as
+//! its `slug`, and keeps the original; `migrated_task_ids` lets the Cline
+//! reader leave those tasks to this one.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
-use crate::providers::opencode::{self, ChildSession};
+use crate::providers::opencode::{self, ChildSession, SessionTree};
+use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// `SQLite` database file inside the Kilo store root.
+/// `SQLite` database file inside the Kilo store root, unless `KILO_DB`
+/// names another.
 pub const DB_FILE: &str = "kilo.db";
 
 const SCHEME: &str = "kilo://";
@@ -26,39 +36,61 @@ const OPENCODE_SCHEME: &str = "opencode://";
 const PROVIDER_ID: &str = "kilo";
 const DISPLAY_NAME: &str = "Kilo Code";
 
-/// Get the Kilo store root: `$KILO_HOME`, `$XDG_DATA_HOME/kilo`, or
-/// `~/.local/share/kilo`.
+/// Kilo's data directory: `$XDG_DATA_HOME/kilo`, or `~/.local/share/kilo`
+/// (on every OS, as `xdg-basedir` resolves it).
+fn data_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_DATA_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("kilo"))
+        .filter(|dir| dir.exists());
+    xdg.or_else(|| {
+        Some(
+            crate::utils::home_dir()?
+                .join(".local")
+                .join("share")
+                .join("kilo"),
+        )
+    })
+}
+
+/// The database file: `KILO_DB` (absolute, or relative to the data
+/// directory), else `<data dir>/kilo.db`. `:memory:` has no file.
+fn db_location() -> Option<PathBuf> {
+    match std::env::var_os("KILO_DB").filter(|db| !db.is_empty()) {
+        Some(db) if db == ":memory:" => None,
+        Some(db) if Path::new(&db).is_absolute() => Some(PathBuf::from(db)),
+        Some(db) => Some(data_dir()?.join(db)),
+        None => Some(data_dir()?.join(DB_FILE)),
+    }
+}
+
+/// Get the Kilo store root: the directory holding the database.
 pub fn get_base_path() -> Option<String> {
-    if let Ok(home) = std::env::var("KILO_HOME") {
-        let path = PathBuf::from(&home);
-        if path.exists() {
-            return Some(home);
-        }
-    }
+    let dir = db_location()?.parent()?.to_path_buf();
+    dir.exists().then(|| dir.to_string_lossy().to_string())
+}
 
-    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
-        let path = PathBuf::from(&xdg_data).join("kilo");
-        if path.exists() {
-            return Some(path.to_string_lossy().to_string());
-        }
-    }
-
-    let home = crate::utils::home_dir()?;
-    let kilo_path = home.join(".local").join("share").join("kilo");
-    if kilo_path.exists() {
-        Some(kilo_path.to_string_lossy().to_string())
-    } else {
-        None
-    }
+/// The database's file name inside [`get_base_path`]: `KILO_DB`'s, else
+/// `kilo.db`.
+pub fn db_file() -> String {
+    std::env::var_os("KILO_DB")
+        .filter(|db| !db.is_empty() && db != ":memory:")
+        .and_then(|db| {
+            Path::new(&db)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| DB_FILE.to_string())
 }
 
 /// Detect a Kilo Code installation (OpenCode-core store).
 ///
 /// Unlike `OpenCode`, Kilo never had a file-backed `storage/` tree — the
-/// database is the only session store — so availability is `kilo.db` alone.
+/// database is the only session store — so availability is the database
+/// alone.
 pub fn detect() -> Option<ProviderInfo> {
     let base_path = get_base_path()?;
-    let db_path = Path::new(&base_path).join(DB_FILE);
+    let db_path = Path::new(&base_path).join(db_file());
 
     Some(ProviderInfo {
         id: PROVIDER_ID.to_string(),
@@ -68,9 +100,45 @@ pub fn detect() -> Option<ProviderInfo> {
     })
 }
 
+/// Legacy task ids Kilo's VS Code extension copied into the database
+/// (`legacy-migration/sessions/lib/session.ts`: `id = ses_migrated_<hash>`,
+/// `slug = <task id>`). Empty when there is no database or no such session.
+pub(crate) fn migrated_task_ids() -> HashSet<String> {
+    // The same policies the reader applies (a symlinked database is
+    // refused, and a symlinked `storage` beside it makes the scan list
+    // nothing), so a task is never hidden from the Cline reader while this
+    // one cannot show its copy.
+    let regular = |db: &PathBuf| {
+        std::fs::symlink_metadata(db).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    };
+    let storage_ok = |db: &PathBuf| {
+        db.parent().is_some_and(|dir| {
+            !std::fs::symlink_metadata(dir.join("storage"))
+                .is_ok_and(|m| m.file_type().is_symlink())
+        })
+    };
+    let Some(db) = db_location().filter(regular).filter(storage_ok) else {
+        return HashSet::new();
+    };
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return HashSet::new();
+    };
+    let Ok(mut stmt) =
+        conn.prepare("SELECT slug FROM session WHERE id LIKE 'ses\\_migrated\\_%' ESCAPE '\\'")
+    else {
+        return HashSet::new();
+    };
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
 /// Rewrite a `kilo://` path into the `opencode://` scheme the shared reader
 /// parses. Paths without the prefix pass through unchanged.
-fn to_store_scheme(path: &str) -> String {
+pub(super) fn to_store_scheme(path: &str) -> String {
     path.strip_prefix(SCHEME)
         .map(|rest| format!("{OPENCODE_SCHEME}{rest}"))
         .unwrap_or_else(|| path.to_string())
@@ -108,13 +176,25 @@ fn rebrand_session(mut session: ClaudeSession) -> ClaudeSession {
 
 /// Scan Kilo projects from the default store root.
 pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
+    scan_projects_reporting(&ScanReport::default())
+}
+
+/// [`scan_projects`], recording in `report` what it could not read.
+pub(crate) fn scan_projects_reporting(report: &ScanReport) -> Result<Vec<ClaudeProject>, String> {
     let base = get_base_path().ok_or("Kilo base path not found")?;
-    scan_projects_at(&base)
+    scan_projects_at_reporting(&base, report)
 }
 
 /// [`scan_projects`] against an explicit store root.
 pub fn scan_projects_at(base_path: &str) -> Result<Vec<ClaudeProject>, String> {
-    opencode::scan_projects_from_store(base_path, DB_FILE)
+    scan_projects_at_reporting(base_path, &ScanReport::default())
+}
+
+fn scan_projects_at_reporting(
+    base_path: &str,
+    report: &ScanReport,
+) -> Result<Vec<ClaudeProject>, String> {
+    opencode::scan_projects_from_store_reporting(base_path, &db_file(), report)
         .map(|projects| projects.into_iter().map(rebrand_project).collect())
         .map_err(rebrand_error)
 }
@@ -128,20 +208,63 @@ pub fn load_sessions(
     load_sessions_at(&base_path, project_path, exclude_sidechain)
 }
 
+/// [`load_sessions`], recording in `report` what it could not read.
+pub(crate) fn load_sessions_reporting(
+    project_path: &str,
+    report: &ScanReport,
+) -> Result<Vec<ClaudeSession>, String> {
+    let base_path = get_base_path().ok_or_else(|| "Kilo not found".to_string())?;
+    load_sessions_at_reporting(&base_path, project_path, report)
+}
+
 /// [`load_sessions`] against an explicit store root.
 pub fn load_sessions_at(
     base_path: &str,
     project_path: &str,
-    exclude_sidechain: bool,
+    _exclude_sidechain: bool,
 ) -> Result<Vec<ClaudeSession>, String> {
-    opencode::load_sessions_at(
+    load_sessions_at_reporting(base_path, project_path, &ScanReport::default())
+}
+
+fn load_sessions_at_reporting(
+    base_path: &str,
+    project_path: &str,
+    report: &ScanReport,
+) -> Result<Vec<ClaudeSession>, String> {
+    opencode::load_sessions_at_reporting(
         base_path,
-        DB_FILE,
+        &db_file(),
         &to_store_scheme(project_path),
-        exclude_sidechain,
+        report,
     )
     .map(|sessions| sessions.into_iter().map(rebrand_session).collect())
     .map_err(rebrand_error)
+}
+
+pub(crate) fn load_listed_sessions(
+    project_path: &str,
+) -> Result<Vec<opencode::sidebar::ListedSession>, String> {
+    let base = get_base_path().ok_or_else(|| "Kilo not found".to_string())?;
+    load_listed_sessions_at(&base, project_path)
+}
+
+fn load_listed_sessions_at(
+    base: &str,
+    project_path: &str,
+) -> Result<Vec<opencode::sidebar::ListedSession>, String> {
+    let sessions = opencode::sidebar::load_listed_sessions_at(
+        base,
+        &db_file(),
+        &to_store_scheme(project_path),
+    )
+    .map_err(rebrand_error)?;
+    Ok(sessions
+        .into_iter()
+        .map(|row| opencode::sidebar::ListedSession {
+            session: rebrand_session(row.session),
+            parent_session_id: row.parent_session_id.as_deref().map(to_kilo_scheme),
+        })
+        .collect())
 }
 
 /// Load messages for a Kilo session (`kilo://<project_id>/<session_id>` or
@@ -153,7 +276,7 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// [`load_messages`] against an explicit store root.
 pub fn load_messages_at(base_path: &str, session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
-    opencode::load_messages_at(base_path, DB_FILE, &to_store_scheme(session_path))
+    opencode::load_messages_at(base_path, &db_file(), &to_store_scheme(session_path))
         .map(|messages| {
             messages
                 .into_iter()
@@ -168,23 +291,39 @@ pub fn load_messages_at(base_path: &str, session_path: &str) -> Result<Vec<Claud
 
 /// Search across all Kilo sessions.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let base_path = get_base_path().ok_or_else(|| "Kilo not found".to_string())?;
-    search_at(&base_path, query, limit)
+    Ok(search_filtered(&base_path, query, limit, filters))
 }
 
 /// [`search`] against an explicit store root.
 pub fn search_at(base_path: &str, query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
-    opencode::search_at(base_path, DB_FILE, query, limit)
-        .map(|messages| {
-            messages
-                .into_iter()
-                .map(|mut message| {
-                    message.provider = Some(PROVIDER_ID.to_string());
-                    message
-                })
-                .collect()
-        })
-        .map_err(rebrand_error)
+    Ok(search_filtered(
+        base_path,
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+fn search_filtered(
+    base_path: &str,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
+    opencode::search_at_filtered(base_path, &db_file(), query, limit, &|message| {
+        message.provider = Some(PROVIDER_ID.to_string());
+        message.project_path = message.project_path.as_deref().map(to_kilo_scheme);
+        filters.matches(message)
+    })
 }
 
 /// Child sessions (subagent runs) of a Kilo session, read from `kilo.db`.
@@ -201,18 +340,75 @@ pub fn load_child_sessions_at(
     project_id: &str,
     session_id: &str,
 ) -> Vec<ChildSession> {
-    opencode::load_child_sessions_from_db(base_path, DB_FILE, project_id, session_id)
+    opencode::load_child_sessions_from_db(base_path, &db_file(), project_id, session_id)
+}
+
+/// Messages of a Kilo session's descendant sessions (subagent runs), marked
+/// as sidechain like the `OpenCode` reader's (#577).
+pub fn load_subagent_messages(session_path: &str) -> Vec<ClaudeMessage> {
+    let Some(base_path) = get_base_path() else {
+        return Vec::new();
+    };
+    load_subagent_messages_at(&base_path, session_path)
+}
+
+/// [`load_subagent_messages`] against an explicit store root.
+pub fn load_subagent_messages_at(base_path: &str, session_path: &str) -> Vec<ClaudeMessage> {
+    rebrand_messages(opencode::load_subagent_messages_at(
+        base_path,
+        &db_file(),
+        &to_store_scheme(session_path),
+    ))
+}
+
+/// How a Kilo project's sessions nest (`kilo://<project_id>`), read from
+/// `kilo.db` like the `OpenCode` reader's (#577).
+pub fn load_session_tree(project_path: &str) -> SessionTree {
+    let Some(base_path) = get_base_path() else {
+        return SessionTree::default();
+    };
+    opencode::load_session_tree_at(&base_path, &db_file(), &to_store_scheme(project_path))
+}
+
+/// [`load_subagent_messages`] with the project's [`SessionTree`] already
+/// loaded.
+pub fn load_tree_subagent_messages(tree: &SessionTree, session_path: &str) -> Vec<ClaudeMessage> {
+    let Some(base_path) = get_base_path() else {
+        return Vec::new();
+    };
+    rebrand_messages(opencode::load_tree_subagent_messages_at(
+        &base_path,
+        &db_file(),
+        tree,
+        &to_store_scheme(session_path),
+    ))
+}
+
+fn rebrand_messages(messages: Vec<ClaudeMessage>) -> Vec<ClaudeMessage> {
+    messages
+        .into_iter()
+        .map(|mut message| {
+            message.provider = Some(PROVIDER_ID.to_string());
+            message
+        })
+        .collect()
 }
 
 /// Fixture helpers for a minimal `kilo.db`, shared with stats tests that need
-/// a Kilo store behind `KILO_HOME`.
+/// a Kilo store behind `KILO_DB`.
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::DB_FILE;
     use std::path::Path;
 
     pub(crate) fn create_test_db(dir: &Path) -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open(dir.join(DB_FILE)).expect("open kilo.db");
+        create_db(&dir.join(DB_FILE))
+    }
+
+    /// An `OpenCode`-core database at `path` (`kilo.db`, or `opencode.db`
+    /// for an `OpenCode` store: the schema is the same).
+    pub(crate) fn create_db(path: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).expect("open the OpenCode-core db");
         conn.execute_batch(
             "CREATE TABLE project (
                 id TEXT PRIMARY KEY, worktree TEXT NOT NULL, name TEXT,
@@ -295,14 +491,49 @@ pub(crate) mod test_support {
         )
         .unwrap();
     }
+
+    /// Add a session `id` in `proj1` whose `parent_id` is `parent` (a
+    /// subagent run), with one assistant reply carrying token usage.
+    pub(crate) fn seed_subagent_run(
+        conn: &rusqlite::Connection,
+        id: &str,
+        parent: &str,
+        input: u32,
+        output: u32,
+    ) {
+        conn.execute(
+            "INSERT INTO session (id, project_id, title, directory, time_created, time_updated,
+                                  parent_id)
+             VALUES (?1, 'proj1', ?1, '/tmp/kilo-project', 1700000200000, 1700000200000, ?2)",
+            rusqlite::params![id, parent],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message (id, session_id, time_created, time_updated, data)
+             VALUES (?1, ?2, 1700000210000, 1700000210000, ?3)",
+            rusqlite::params![
+                format!("msg_{id}"),
+                id,
+                format!(
+                    "{{\"role\":\"assistant\",\"modelID\":\"kilo-test-model\",\
+                     \"time\":{{\"created\":1700000210000}},\
+                     \"tokens\":{{\"input\":{input},\"output\":{output}}}}}"
+                )
+            ],
+        )
+        .unwrap();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{create_test_db, seed};
+    use super::test_support::{create_db, create_test_db, seed};
     use super::*;
 
+    // Serial: these read `db_file()`, which `kilo_db_names_the_database`
+    // changes through `KILO_DB`.
     #[test]
+    #[serial_test::serial]
     fn scan_projects_rebrands_to_kilo_scheme() {
         let tmp = tempfile::tempdir().unwrap();
         let conn = create_test_db(tmp.path());
@@ -318,6 +549,40 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn sidebar_groups_and_pages_kilo_runs_with_kilo_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = create_test_db(tmp.path());
+        seed(&conn);
+        super::test_support::seed_subagent_run(&conn, "ses_child", "ses_001", 100, 50);
+        super::test_support::seed_subagent_run(&conn, "ses_leaf", "ses_child", 30, 10);
+        let base = tmp.path().to_str().unwrap();
+        let projects = scan_projects_at(base).unwrap();
+        let projects = opencode::sidebar::group_projects(base, DB_FILE, projects);
+        assert_eq!(
+            (
+                projects[0].project.session_count,
+                projects[0].subagent_count
+            ),
+            (1, 2)
+        );
+        let sessions = load_listed_sessions_at(base, "kilo://proj1").unwrap();
+        let page = opencode::sidebar::page(sessions, 0, 1, Some("kilo://proj1/ses_leaf"));
+        assert_eq!((page.total, page.next_offset, page.has_more), (1, 1, false));
+        assert_eq!(page.sessions[1].file_path, "kilo://proj1/ses_child");
+        assert_eq!(
+            page.sessions[1].parent_session_id.as_deref(),
+            Some("kilo://ses_001")
+        );
+        assert_eq!(
+            page.sessions[2].parent_session_id.as_deref(),
+            Some("kilo://ses_child")
+        );
+        assert_eq!(page.sessions[2].provider.as_deref(), Some("kilo"));
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn load_sessions_and_messages_roundtrip_through_kilo_scheme() {
         let tmp = tempfile::tempdir().unwrap();
         let conn = create_test_db(tmp.path());
@@ -348,6 +613,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn search_finds_text_and_rebrands_provider() {
         let tmp = tempfile::tempdir().unwrap();
         let conn = create_test_db(tmp.path());
@@ -359,7 +625,68 @@ mod tests {
         assert_eq!(results[0].provider.as_deref(), Some("kilo"));
     }
 
+    /// #672: hits carry the `kilo://` path scan emits for their project, so
+    /// same-named worktrees stay apart.
     #[test]
+    #[serial_test::serial]
+    fn search_hits_carry_scanned_kilo_project_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = create_test_db(tmp.path());
+        for (project, worktree, session) in [
+            ("proj_a", "/work/client-a/app", "ses_a"),
+            ("proj_b", "/work/client-b/app", "ses_b"),
+        ] {
+            conn.execute(
+                "INSERT INTO project (id, worktree, time_created, time_updated)
+                 VALUES (?1, ?2, 1700000000000, 1700000000000)",
+                rusqlite::params![project, worktree],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session (id, project_id, title, directory, time_created, time_updated)
+                 VALUES (?1, ?2, 't', ?3, 1700000000000, 1700000000000)",
+                rusqlite::params![session, project, worktree],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data)
+                 VALUES (?1, ?1, 1700000010000, 1700000010000,
+                         '{\"role\":\"user\",\"time\":{\"created\":1700000010000}}')",
+                [session],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+                 VALUES (?1, ?1, ?1, 1700000010000, 1700000010000,
+                         '{\"type\":\"text\",\"text\":\"needle\"}')",
+                [session],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let base = tmp.path().to_string_lossy().to_string();
+
+        let projects = scan_projects_at(&base).unwrap();
+        let results = search_at(&base, "needle", 10).unwrap();
+        assert_eq!(results.len(), 2);
+        for (worktree, session) in [
+            ("/work/client-a/app", "ses_a"),
+            ("/work/client-b/app", "ses_b"),
+        ] {
+            let project = projects.iter().find(|p| p.actual_path == worktree).unwrap();
+            assert_eq!(project.name, "app");
+            let hit = results.iter().find(|m| m.session_id == session).unwrap();
+            assert_eq!(hit.project_path.as_deref(), Some(project.path.as_str()));
+            let query = serde_json::json!({"projectPaths":[project.path]});
+            let scoped = search_filtered(&base, "needle", 1, &SearchFilters::parse(&query));
+            assert_eq!(scoped.len(), 1);
+            assert_eq!(scoped[0].session_id, session);
+        }
+        assert_ne!(results[0].project_path, results[1].project_path);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn errors_are_reported_in_kilo_terms() {
         let tmp = tempfile::tempdir().unwrap();
         drop(create_test_db(tmp.path()));
@@ -382,6 +709,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn child_sessions_read_from_kilo_db() {
         let tmp = tempfile::tempdir().unwrap();
         let conn = create_test_db(tmp.path());
@@ -401,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a real Kilo store on this machine (KILO_HOME or ~/.local/share/kilo)"]
+    #[ignore = "requires a real Kilo store on this machine (KILO_DB or ~/.local/share/kilo)"]
     fn real_store_smoke_scan_and_load() {
         let Some(base) = get_base_path() else {
             eprintln!("no Kilo store on this machine; nothing to verify");
@@ -422,30 +750,49 @@ mod tests {
         assert_eq!(messages[0].provider.as_deref(), Some("kilo"));
     }
 
+    /// `KILO_DB` names the database file; its directory is the store root
+    /// and its own file name is read, not `kilo.db`.
     #[test]
-    fn detect_uses_kilo_home_override() {
-        struct EnvVarGuard(&'static str);
+    #[serial_test::serial]
+    fn kilo_db_names_the_database() {
+        struct EnvVarGuard(&'static str, Option<std::ffi::OsString>);
         impl EnvVarGuard {
             fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
+                let previous = std::env::var_os(key);
                 std::env::set_var(key, value);
-                Self(key)
+                Self(key, previous)
             }
         }
         impl Drop for EnvVarGuard {
             fn drop(&mut self) {
-                std::env::remove_var(self.0);
+                match self.1.take() {
+                    Some(value) => std::env::set_var(self.0, value),
+                    None => std::env::remove_var(self.0),
+                }
             }
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let conn = create_test_db(tmp.path());
+        let db = tmp.path().join("work.db");
+        let conn = create_db(&db);
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO session (id, project_id, slug, title, directory, time_created, time_updated)
+             VALUES ('ses_migrated_0123', 'proj1', 'legacy-task-1', 'old', '/w', 1, 1)",
+            [],
+        )
+        .unwrap();
         drop(conn);
 
-        let _guard = EnvVarGuard::set("KILO_HOME", tmp.path().as_os_str());
-        let info = detect().expect("KILO_HOME store should be detected");
-        assert_eq!(info.id, "kilo");
-        assert_eq!(info.display_name, "Kilo Code");
+        let _guard = EnvVarGuard::set("KILO_DB", db.as_os_str());
+        let info = detect().expect("the KILO_DB store should be detected");
         assert_eq!(info.base_path, tmp.path().to_string_lossy());
         assert!(info.is_available);
+        assert_eq!(db_file(), "work.db");
+        assert!(!scan_projects().unwrap().is_empty());
+        assert_eq!(
+            migrated_task_ids(),
+            HashSet::from(["legacy-task-1".to_string()])
+        );
     }
 }

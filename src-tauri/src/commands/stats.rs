@@ -4,9 +4,12 @@ use crate::models::MessageContent;
 use crate::models::{
     ActivityHeatmap, ClaudeMessage, DailyStats, GlobalStatsSummary, ModelContextStats, ModelStats,
     ProjectRanking, ProjectStatsSummary, ProviderUsageStats, RawLogEntry, SessionComparison,
-    SessionTokenStats, TokenDistribution, TokenUsage, ToolUsageStats,
+    SessionTokenStats, SubagentTokenStats, TokenDistribution, TokenUsage, TokenUsageRecording,
+    ToolUsageStats,
 };
 use crate::providers;
+use crate::providers::opencode::SessionTree;
+use crate::providers::scan_report::ScanReport;
 use crate::utils::find_line_ranges;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use memmap2::Mmap;
@@ -18,9 +21,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod cache;
+mod provider_cache;
+mod recording;
+use recording::TokenRecordingEvidence;
 #[cfg(all(test, unix))]
 mod path_safety_tests;
+#[cfg(test)]
+mod recording_tests;
 pub(crate) mod session_files;
+pub mod usage_breakdown;
+use usage_breakdown::ranking::{intern_rates_until, rate_period_until};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 enum StatsProvider {
@@ -38,6 +48,7 @@ enum StatsProvider {
     OpenHands,
     OpenInterpreter,
     PearAI,
+    Qoder,
     Qwen,
     Trae,
     Vibe,
@@ -56,6 +67,11 @@ enum StatsProvider {
     Gemini,
     Cursor,
     Zcode,
+    Hermes,
+    /// claude.ai account exports: no token usage, so never in the global
+    /// totals or the usage breakdown's counted providers.
+    ClaudeAi,
+    CursorAcp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +115,7 @@ fn stats_provider_id(provider: StatsProvider) -> &'static str {
         StatsProvider::OpenHands => "openhands",
         StatsProvider::OpenInterpreter => "openinterpreter",
         StatsProvider::PearAI => "pearai",
+        StatsProvider::Qoder => "qoder",
         StatsProvider::Qwen => "qwen",
         StatsProvider::Trae => "trae",
         StatsProvider::Vibe => "vibe",
@@ -117,6 +134,9 @@ fn stats_provider_id(provider: StatsProvider) -> &'static str {
         StatsProvider::Gemini => "gemini",
         StatsProvider::Cursor => "cursor",
         StatsProvider::Zcode => "zcode",
+        StatsProvider::Hermes => "hermes",
+        StatsProvider::ClaudeAi => "claude-ai",
+        StatsProvider::CursorAcp => "cursor-acp",
     }
 }
 
@@ -279,6 +299,7 @@ fn should_include_stats_entry(
 fn is_synthetic_antigravity_prompt(message: &ClaudeMessage) -> bool {
     message.provider.as_deref() == Some("antigravity")
         && message.message_type == "user"
+        && message.subtype.as_deref() == Some(providers::antigravity::USAGE_PROMPT)
         && message.usage.is_none()
 }
 
@@ -308,6 +329,7 @@ fn all_stats_providers() -> HashSet<StatsProvider> {
         StatsProvider::OpenHands,
         StatsProvider::OpenInterpreter,
         StatsProvider::PearAI,
+        StatsProvider::Qoder,
         StatsProvider::Qwen,
         StatsProvider::Trae,
         StatsProvider::Vibe,
@@ -326,6 +348,9 @@ fn all_stats_providers() -> HashSet<StatsProvider> {
         StatsProvider::Gemini,
         StatsProvider::Cursor,
         StatsProvider::Zcode,
+        StatsProvider::Hermes,
+        StatsProvider::ClaudeAi,
+        StatsProvider::CursorAcp,
     ]
     .into_iter()
     .collect()
@@ -354,8 +379,12 @@ fn parse_active_stats_providers(active_providers: Option<Vec<String>>) -> HashSe
             "openhands" => Some(StatsProvider::OpenHands),
             "openinterpreter" => Some(StatsProvider::OpenInterpreter),
             "pearai" => Some(StatsProvider::PearAI),
+            "qoder" => Some(StatsProvider::Qoder),
             "qwen" => Some(StatsProvider::Qwen),
             "zcode" => Some(StatsProvider::Zcode),
+            "hermes" => Some(StatsProvider::Hermes),
+            "claude-ai" => Some(StatsProvider::ClaudeAi),
+            "cursor-acp" => Some(StatsProvider::CursorAcp),
             "trae" => Some(StatsProvider::Trae),
             "vibe" => Some(StatsProvider::Vibe),
             "zed" => Some(StatsProvider::Zed),
@@ -413,6 +442,8 @@ fn detect_project_provider(project_path: &str) -> StatsProvider {
         StatsProvider::OpenInterpreter
     } else if project_path.starts_with("pearai://") {
         StatsProvider::PearAI
+    } else if project_path.starts_with("qoder://") {
+        StatsProvider::Qoder
     } else if project_path.starts_with("qwen://") {
         StatsProvider::Qwen
     } else if project_path.starts_with("trae://") {
@@ -423,6 +454,12 @@ fn detect_project_provider(project_path: &str) -> StatsProvider {
         StatsProvider::Zed
     } else if project_path.starts_with("zcode://") {
         StatsProvider::Zcode
+    } else if project_path.starts_with("hermes://") {
+        StatsProvider::Hermes
+    } else if project_path.starts_with("claude-ai://") {
+        StatsProvider::ClaudeAi
+    } else if project_path.starts_with("cursor-acp://") {
+        StatsProvider::CursorAcp
     } else if project_path.starts_with("codex://") {
         StatsProvider::Codex
     } else if project_path.starts_with("forgecode://") {
@@ -442,7 +479,11 @@ fn detect_project_provider(project_path: &str) -> StatsProvider {
         StatsProvider::Gemini
     } else if project_path.starts_with("cursor://") {
         StatsProvider::Cursor
-    } else if is_antigravity_path(project_path) {
+    } else if project_path.starts_with(providers::antigravity::DESKTOP_SCHEME)
+        || project_path.starts_with(providers::antigravity_cli::SCHEME)
+        || is_antigravity_path(project_path)
+    {
+        // Both layouts are listed under the same provider.
         StatsProvider::Antigravity
     } else if is_ompi_path(project_path) {
         StatsProvider::Ompi
@@ -465,14 +506,12 @@ fn detect_project_provider(project_path: &str) -> StatsProvider {
 
 /// Whether a project path is read as Claude history (the fallback for any
 /// path no other provider claims).
-#[cfg(feature = "webui-server")]
 pub(crate) fn is_claude_project_path(project_path: &str) -> bool {
     detect_project_provider(project_path) == StatsProvider::Claude
 }
 
 /// Whether a session path is read as Claude history (the fallback for any
 /// path no other provider claims).
-#[cfg(feature = "webui-server")]
 pub(crate) fn is_claude_session_path(session_path: &str) -> bool {
     detect_session_provider(session_path) == StatsProvider::Claude
 }
@@ -485,7 +524,9 @@ fn detect_session_provider(session_path: &str) -> StatsProvider {
     if session_path.starts_with("amazonq://") {
         return StatsProvider::AmazonQ;
     }
-    if session_path.starts_with("cline://") {
+    // A Cline session is opened by the file it lists as well as by its id
+    // (#707).
+    if session_path.starts_with("cline://") || providers::cline::is_session_file(session_path) {
         return StatsProvider::Cline;
     }
     if session_path.starts_with("continue://") {
@@ -512,6 +553,9 @@ fn detect_session_provider(session_path: &str) -> StatsProvider {
     if session_path.starts_with("pearai://") {
         return StatsProvider::PearAI;
     }
+    if session_path.starts_with("qoder://") {
+        return StatsProvider::Qoder;
+    }
     if session_path.starts_with("qwen://") {
         return StatsProvider::Qwen;
     }
@@ -526,6 +570,15 @@ fn detect_session_provider(session_path: &str) -> StatsProvider {
     }
     if session_path.starts_with("zcode://") {
         return StatsProvider::Zcode;
+    }
+    if session_path.starts_with("hermes://") {
+        return StatsProvider::Hermes;
+    }
+    if session_path.starts_with("claude-ai://") {
+        return StatsProvider::ClaudeAi;
+    }
+    if session_path.starts_with("cursor-acp://") {
+        return StatsProvider::CursorAcp;
     }
     if path_under_root(session_path, providers::cursor_agent::get_base_path()) {
         return StatsProvider::CursorAgent;
@@ -565,7 +618,12 @@ fn detect_session_provider(session_path: &str) -> StatsProvider {
         return StatsProvider::Kimi;
     }
 
-    if is_antigravity_path(session_path) {
+    if is_antigravity_path(session_path)
+        || providers::antigravity_cli::default_root().is_some_and(|root| {
+            Path::new(session_path).starts_with(root)
+                && providers::antigravity_cli::owns_session_path(session_path)
+        })
+    {
         return StatsProvider::Antigravity;
     }
 
@@ -590,14 +648,20 @@ fn detect_session_provider(session_path: &str) -> StatsProvider {
     {
         return StatsProvider::Copilot;
     }
-    if (session_path.contains("/workspaceStorage/")
-        || session_path.contains("\\workspaceStorage\\"))
-        && (session_path.contains("/chatSessions/") || session_path.contains("\\chatSessions\\"))
-        && PathBuf::from(session_path)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+    // Both formats VS Code writes: `.jsonl` patch logs and legacy `.json`.
+    if providers::copilot::is_vscode_session_path(session_path)
+        && PathBuf::from(session_path).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("json")
+        })
     {
         return StatsProvider::Copilot;
+    }
+
+    // Qoder: anchored under one of its transcript stores (`~/.qoder/projects`,
+    // `~/.qoder-cn/projects`, the IDE's store). Its files are Claude-format
+    // JSONL, so without this they would fall through to Claude.
+    if providers::qoder::is_session_path(session_path) {
+        return StatsProvider::Qoder;
     }
 
     // CodeBuddy: path is anchored under ~/.codebuddy/projects (not just substring
@@ -606,17 +670,9 @@ fn detect_session_provider(session_path: &str) -> StatsProvider {
         return StatsProvider::Codebuddy;
     }
 
-    let is_rollout = PathBuf::from(session_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.starts_with("rollout-")
-                && std::path::Path::new(name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-        });
-
-    if is_rollout {
+    // Match the same plain and compressed names as the Codex reader. The
+    // reader validates the actual file against the active and archived roots.
+    if providers::codex::is_rollout_jsonl(Path::new(session_path)) {
         StatsProvider::Codex
     } else {
         StatsProvider::Claude
@@ -628,9 +684,9 @@ fn path_under_root(path: &str, root: Option<String>) -> bool {
 }
 
 fn is_copilot_cli_session_path(session_path: &str) -> bool {
-    if !Path::new(session_path)
+    if Path::new(session_path)
         .file_name()
-        .is_some_and(|name| name == "events.jsonl")
+        .is_none_or(|name| name != "events.jsonl")
     {
         return false;
     }
@@ -647,27 +703,24 @@ fn is_copilot_cli_session_path(session_path: &str) -> bool {
     path.starts_with(root)
 }
 
+/// Desktop workspaces and the legacy store root have a separate usage ledger.
+/// CLI projects store per-turn usage on the messages like other providers.
+fn uses_desktop_usage_records(provider: StatsProvider, project_path: &str) -> bool {
+    provider == StatsProvider::Antigravity
+        && !project_path.starts_with(providers::antigravity_cli::SCHEME)
+}
+
 fn is_antigravity_path(path: &str) -> bool {
     crate::commands::antigravity::resolve_antigravity_root()
         .map(|root| Path::new(path).starts_with(root.as_path()))
         .unwrap_or(false)
 }
 
-/// Whether `path` lies under `~/.codebuddy/projects/`. Anchored detection avoids
-/// false positives from arbitrary substrings (e.g. `/work/foo.codebuddy-test`).
+/// Whether `path` lies under the `CodeBuddy` projects root
+/// (`${CODEBUDDY_CONFIG_DIR:-~/.codebuddy}/projects`). Anchored detection
+/// avoids false positives from arbitrary substrings (e.g. `/work/foo.codebuddy-test`).
 fn is_codebuddy_path(path: &str) -> bool {
-    let Some(home) = crate::utils::home_dir() else {
-        return false;
-    };
-    is_codebuddy_path_under(path, &home)
-}
-
-/// Implementation of [`is_codebuddy_path`] parameterized by the home dir,
-/// so tests can drive the anchored check with a fixed home and not depend
-/// on whether the CI runner has a HOME env at all.
-fn is_codebuddy_path_under(path: &str, home: &Path) -> bool {
-    let root = home.join(".codebuddy").join("projects");
-    Path::new(path).starts_with(root)
+    providers::codebuddy::projects_root().is_some_and(|root| Path::new(path).starts_with(root))
 }
 
 fn is_kimi_path(path: &str) -> bool {
@@ -779,7 +832,9 @@ fn cursor_virtual_paths_match(left: &str, right: &str) -> bool {
 #[inline]
 /// Parse a raw log entry with simd-json.
 fn parse_raw_log_entry_simd(line: &mut [u8]) -> Option<RawLogEntry> {
-    simd_json::serde::from_slice(line).ok()
+    let mut entry: RawLogEntry = simd_json::serde::from_slice(line).ok()?;
+    entry.promote_queued_prompt();
+    Some(entry)
 }
 
 /// Track session-title rows for stats: the last Claude Code `ai-title` and the
@@ -826,6 +881,36 @@ struct GlobalStatsLogEntry {
     tool_use: Option<GlobalStatsToolUse>,
     #[serde(rename = "toolUseResult")]
     tool_use_result: Option<GlobalStatsToolUseResult>,
+    /// For a queued prompt (`type: "attachment"`), see [`Self::promote_queued_prompt`].
+    attachment: Option<serde_json::Value>,
+}
+
+impl GlobalStatsLogEntry {
+    /// The global-stats counterpart of `RawLogEntry::promote_queued_prompt`
+    /// (#815): a message the user sent while Claude Code was working counts as
+    /// the user message it is, as in project and session statistics.
+    fn promote_queued_prompt(&mut self) {
+        if self.message_type != "attachment" || self.message.is_some() {
+            return;
+        }
+        let Some(attachment) = self
+            .attachment
+            .as_mut()
+            .filter(|a| crate::models::is_queued_human_prompt(a))
+        else {
+            return;
+        };
+        let content = attachment["prompt"].take();
+        self.message_type = "user".to_string();
+        self.message = Some(GlobalStatsMessageContent {
+            role: "user".to_string(),
+            id: None,
+            content: Some(content),
+            model: None,
+            usage: None,
+            cost_usd: None,
+        });
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -858,7 +943,9 @@ struct GlobalStatsToolUseResult {
 #[inline]
 /// Parse a lightweight global-stats entry with simd-json.
 fn parse_global_stats_entry_simd(line: &mut [u8]) -> Option<GlobalStatsLogEntry> {
-    simd_json::serde::from_slice(line).ok()
+    let mut entry: GlobalStatsLogEntry = simd_json::serde::from_slice(line).ok()?;
+    entry.promote_queued_prompt();
+    Some(entry)
 }
 
 /// Read the first numeric token field that a provider exposes under one of
@@ -1039,7 +1126,26 @@ fn track_tool_usage_from_global_entry(
 
 /// Intermediate stats collected from a single session file (for parallel processing)
 type ModelUsageAggregate = (u32, u64, u64, u64, u64, u64, u64);
-type ModelContextUsageMap = HashMap<String, HashMap<u64, ModelContextStats>>;
+/// Bucket key inside a model: the earlier rate period the requests fall in
+/// (`until` of the price table's `earlierRates`, `None` for the latest
+/// rates) and the long-context tier threshold.
+type ContextBucketKey = (Option<&'static str>, u64);
+type ModelContextUsageMap = HashMap<String, HashMap<ContextBucketKey, ModelContextStats>>;
+
+/// The [`ContextBucketKey`] of an already-built bucket.
+fn context_bucket_key(bucket: &ModelContextStats) -> ContextBucketKey {
+    (
+        bucket.rates_until.as_deref().and_then(intern_rates_until),
+        bucket.min_context_tokens,
+    )
+}
+
+/// Order of a model's context buckets: rate period (latest rates first, then
+/// the earlier periods by date), then tier threshold.
+fn cmp_context_buckets(a: &ModelContextStats, b: &ModelContextStats) -> std::cmp::Ordering {
+    (a.rates_until.as_deref(), a.min_context_tokens)
+        .cmp(&(b.rates_until.as_deref(), b.min_context_tokens))
+}
 const UNKNOWN_MODEL_NAME: &str = "unknown";
 const MODEL_USAGE_KEY_SEPARATOR: char = '\u{1f}';
 
@@ -1095,6 +1201,10 @@ fn context_tier_min_tokens(model_name: &str, context_tokens: u64) -> u64 {
         "gpt-6.1-sol",
         "gpt-6-luna",
         "gpt-6-astra",
+        "gpt-6-cyber",
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
     ]
     .into_iter()
     .any(matches_model)
@@ -1136,7 +1246,7 @@ fn context_tier_min_tokens(model_name: &str, context_tokens: u64) -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SessionFileStats {
     total_messages: u32,
     total_tokens: u64,
@@ -1153,6 +1263,7 @@ struct SessionFileStats {
     first_message: Option<DateTime<Utc>>,
     last_message: Option<DateTime<Utc>>,
     project_name: String,
+    project_path: String,
     provider: StatsProvider,
 }
 
@@ -1166,29 +1277,45 @@ fn claude_session_project_name(session_path: &Path) -> String {
         .to_string()
 }
 
+/// Display name of the scanned Claude project, including for nested session files.
+fn claude_project_name(project_path: &Path) -> String {
+    project_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Unknown")
+        .to_string()
+}
+
 /// Process a session file into the lightweight global stats representation.
 /// Served from the per-file daily-aggregate cache when the file is unchanged
 /// and the date filter composes from daily buckets; otherwise falls back to
-/// the full scan (see the `cache` module design note).
+/// the full scan (see the `cache` module design note). `root` is the
+/// canonical directory the file was found under: it is read inside it only
+/// (`session_files::open_session_file`).
 fn process_session_file_for_global_stats(
     session_path: &PathBuf,
+    root: &Path,
+    project_path: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<SessionFileStats> {
-    if let Some(aggregate) = cache::global_stats_cache().get_or_build(session_path, mode, || {
-        cache::build_global_file_aggregate(session_path, mode)
-    }) {
+    if let Some(aggregate) =
+        cache::global_stats_cache().get_or_build(session_path, root, mode, |file| {
+            cache::build_global_file_aggregate(file, mode)
+        })
+    {
         if let cache::Composed::Ready(stats) = cache::compose_global(
             &aggregate,
-            claude_session_project_name(session_path),
+            claude_project_name(project_path),
+            project_path.to_string_lossy().to_string(),
             s_limit,
             e_limit,
         ) {
             return Some(stats);
         }
     }
-    scan_session_file_for_global_stats(session_path, mode, s_limit, e_limit)
+    scan_session_file_for_global_stats(session_path, root, project_path, mode, s_limit, e_limit)
 }
 
 /// Process a single session file using lightweight deserialization for global stats.
@@ -1197,18 +1324,21 @@ fn process_session_file_for_global_stats(
 /// Full-scan path for global stats (cache miss / non-composable date filter).
 fn scan_session_file_for_global_stats(
     session_path: &PathBuf,
+    root: &Path,
+    project_path: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<SessionFileStats> {
-    let file = fs::File::open(session_path).ok()?;
+    let (file, _) = session_files::open_session_file(session_path, root).ok()?;
 
     // SAFETY: We're only reading the file, and the file handle is kept open
     // for the duration of the mmap's lifetime. Session files are append-only.
     let mmap = unsafe { Mmap::map(&file) }.ok()?;
 
     let mut stats = SessionFileStats {
-        project_name: claude_session_project_name(session_path),
+        project_name: claude_project_name(project_path),
+        project_path: project_path.to_string_lossy().to_string(),
         provider: StatsProvider::Claude,
         ..Default::default()
     };
@@ -1261,7 +1391,7 @@ fn scan_session_file_for_global_stats(
                     reasoning_tokens,
                     tokens,
                 ),
-            ..
+            cache_creation_tokens_1h,
         } = dedup_token_totals(&mut seen_usage_keys, "", message_id, uuid, &usage);
         let source_cost = entry
             .cost_usd
@@ -1285,23 +1415,27 @@ fn scan_session_file_for_global_stats(
             .as_ref()
             .is_some_and(|message| message.model.is_some());
         if has_model || tokens > 0 || deduped_source_cost.is_some() {
-            let model_entry = stats
-                .model_usage
-                .entry(model_name.to_string())
-                .or_insert((0, 0, 0, 0, 0, 0, 0));
-            model_entry.0 += 1;
-            model_entry.1 += tokens;
-            model_entry.2 += input_tokens;
-            model_entry.3 += output_tokens;
-            model_entry.4 += cache_creation_tokens;
-            model_entry.5 += cache_read_tokens;
-            model_entry.6 += reasoning_tokens;
-            if let Some(cost_usd) = deduped_source_cost {
-                *stats
-                    .model_costs
-                    .entry(model_name.to_string())
-                    .or_insert(0.0) += cost_usd;
-            }
+            accumulate_model_usage(
+                &mut stats.model_usage,
+                &mut stats.model_context_usage,
+                &mut stats.model_costs,
+                ModelUsageUpdate {
+                    model_name,
+                    service_tier: usage.service_tier.as_deref(),
+                    totals: (
+                        input_tokens,
+                        output_tokens,
+                        cache_creation_tokens,
+                        cache_read_tokens,
+                        reasoning_tokens,
+                        tokens,
+                    ),
+                    cache_creation_tokens_1h,
+                    context_tokens: usage_context_tokens(&usage),
+                    source_cost: deduped_source_cost,
+                    timestamp: parsed_timestamp,
+                },
+            );
         }
 
         let Some(timestamp) = parsed_timestamp else {
@@ -1319,14 +1453,11 @@ fn scan_session_file_for_global_stats(
         // Track first/last message
         if stats
             .first_message
-            .map_or(true, |current| timestamp < current)
+            .is_none_or(|current| timestamp < current)
         {
             stats.first_message = Some(timestamp);
         }
-        if stats
-            .last_message
-            .map_or(true, |current| timestamp > current)
-        {
+        if stats.last_message.is_none_or(|current| timestamp > current) {
             stats.last_message = Some(timestamp);
         }
 
@@ -1405,6 +1536,7 @@ fn calculate_session_duration(
 fn build_global_session_file_stats_from_messages(
     provider: StatsProvider,
     project_name: String,
+    project_path: String,
     messages: &[ClaudeMessage],
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
@@ -1416,6 +1548,7 @@ fn build_global_session_file_stats_from_messages(
 
     let mut stats = SessionFileStats {
         project_name,
+        project_path,
         provider,
         ..Default::default()
     };
@@ -1451,7 +1584,7 @@ fn build_global_session_file_stats_from_messages(
                     reasoning_tokens,
                     tokens,
                 ),
-            ..
+            cache_creation_tokens_1h,
         } = dedup_token_totals_msg(&mut seen_usage_keys, message, &usage);
         let deduped_source_cost = dedup_source_cost(
             &mut seen_cost_keys,
@@ -1468,24 +1601,27 @@ fn build_global_session_file_stats_from_messages(
         stats.token_distribution.cache_read += cache_read_tokens;
         stats.token_distribution.reasoning += reasoning_tokens;
         if message.model.is_some() || tokens > 0 || deduped_source_cost.is_some() {
-            let model_name = message.model.as_deref().unwrap_or(UNKNOWN_MODEL_NAME);
-            let model_entry = stats
-                .model_usage
-                .entry(model_name.to_string())
-                .or_insert((0, 0, 0, 0, 0, 0, 0));
-            model_entry.0 += 1;
-            model_entry.1 += tokens;
-            model_entry.2 += input_tokens;
-            model_entry.3 += output_tokens;
-            model_entry.4 += cache_creation_tokens;
-            model_entry.5 += cache_read_tokens;
-            model_entry.6 += reasoning_tokens;
-            if let Some(cost_usd) = deduped_source_cost {
-                *stats
-                    .model_costs
-                    .entry(model_name.to_string())
-                    .or_insert(0.0) += cost_usd;
-            }
+            accumulate_model_usage(
+                &mut stats.model_usage,
+                &mut stats.model_context_usage,
+                &mut stats.model_costs,
+                ModelUsageUpdate {
+                    model_name: message.model.as_deref().unwrap_or(UNKNOWN_MODEL_NAME),
+                    service_tier: usage.service_tier.as_deref(),
+                    totals: (
+                        input_tokens,
+                        output_tokens,
+                        cache_creation_tokens,
+                        cache_read_tokens,
+                        reasoning_tokens,
+                        tokens,
+                    ),
+                    cache_creation_tokens_1h,
+                    context_tokens: usage_context_tokens(&usage),
+                    source_cost: deduped_source_cost,
+                    timestamp: parsed_timestamp,
+                },
+            );
         }
 
         if let Some(timestamp) = parsed_timestamp {
@@ -1578,8 +1714,12 @@ fn scan_stats_projects(
         StatsProvider::OpenHands => providers::openhands::scan_projects(),
         StatsProvider::OpenInterpreter => providers::openinterpreter::scan_projects(),
         StatsProvider::PearAI => providers::pearai::scan_projects(),
+        StatsProvider::Qoder => providers::qoder::scan_projects(),
         StatsProvider::Qwen => providers::qwen::scan_projects(),
         StatsProvider::Zcode => providers::zcode::scan_projects(),
+        StatsProvider::Hermes => providers::hermes::scan_projects(),
+        StatsProvider::ClaudeAi => providers::claude_ai::scan_projects(),
+        StatsProvider::CursorAcp => providers::cursor_acp::scan_projects(),
         StatsProvider::Trae => providers::trae::scan_projects(),
         StatsProvider::Vibe => providers::vibe::scan_projects(),
         StatsProvider::Zed => providers::zed::scan_projects(),
@@ -1619,8 +1759,12 @@ fn load_stats_sessions(
             providers::openinterpreter::load_sessions(project_path, false)
         }
         StatsProvider::PearAI => providers::pearai::load_sessions(project_path, false),
+        StatsProvider::Qoder => providers::qoder::load_sessions(project_path, false),
         StatsProvider::Qwen => providers::qwen::load_sessions(project_path, false),
         StatsProvider::Zcode => providers::zcode::load_sessions(project_path, false),
+        StatsProvider::Hermes => providers::hermes::load_sessions(project_path, false),
+        StatsProvider::ClaudeAi => providers::claude_ai::load_sessions(project_path, false),
+        StatsProvider::CursorAcp => providers::cursor_acp::load_sessions(project_path, false),
         StatsProvider::Trae => providers::trae::load_sessions(project_path, false),
         StatsProvider::Vibe => providers::vibe::load_sessions(project_path, false),
         StatsProvider::Zed => providers::zed::load_sessions(project_path, false),
@@ -1641,10 +1785,63 @@ fn load_stats_sessions(
     }
 }
 
+/// The provider's own store detection (`providers::<id>::detect`, the one
+/// the provider list uses): where its store is and whether it holds history.
+/// `None` when the provider cannot even locate a store. The scanners above
+/// answer `Ok([])` both for an empty store and for a missing one, so a
+/// caller that reports coverage asks this first.
+fn stats_provider_store(provider: StatsProvider) -> Option<providers::ProviderInfo> {
+    match provider {
+        StatsProvider::Aider => providers::aider::detect(),
+        StatsProvider::AmazonQ => providers::amazon_q::detect(),
+        StatsProvider::Cline => providers::cline::detect(),
+        StatsProvider::Codebuddy => providers::codebuddy::detect(),
+        StatsProvider::Codex => providers::codex::detect(),
+        StatsProvider::Continue => providers::continue_dev::detect(),
+        StatsProvider::ForgeCode => providers::forgecode::detect(),
+        StatsProvider::Kilo => providers::kilo::detect(),
+        StatsProvider::OpenCode => providers::opencode::detect(),
+        StatsProvider::OpenHands => providers::openhands::detect(),
+        StatsProvider::OpenInterpreter => providers::openinterpreter::detect(),
+        StatsProvider::PearAI => providers::pearai::detect(),
+        StatsProvider::Qoder => providers::qoder::detect(),
+        StatsProvider::Qwen => providers::qwen::detect(),
+        StatsProvider::Zcode => providers::zcode::detect(),
+        StatsProvider::Trae => providers::trae::detect(),
+        StatsProvider::Vibe => providers::vibe::detect(),
+        StatsProvider::Zed => providers::zed::detect(),
+        StatsProvider::Crush => providers::crush::detect(),
+        StatsProvider::CursorAgent => providers::cursor_agent::detect(),
+        StatsProvider::Goose => providers::goose::detect(),
+        StatsProvider::Kiro => providers::kiro::detect(),
+        StatsProvider::Llm => providers::llm::detect(),
+        StatsProvider::Grok => providers::grok::detect(),
+        StatsProvider::Hermes => providers::hermes::detect(),
+        StatsProvider::ClaudeAi => providers::claude_ai::detect(),
+        StatsProvider::CursorAcp => providers::cursor_acp::detect(),
+        StatsProvider::Kimi => providers::kimi::detect(),
+        StatsProvider::Antigravity => providers::antigravity::detect(),
+        StatsProvider::Copilot => providers::copilot::detect(),
+        StatsProvider::Ompi => providers::ompi::detect(),
+        StatsProvider::Pi => providers::pi::detect(),
+        StatsProvider::Gemini => providers::gemini::detect(),
+        StatsProvider::Cursor => providers::cursor::detect(),
+        StatsProvider::Claude => providers::claude::detect(),
+    }
+}
+
+#[cfg(test)]
+static PROVIDER_STATS_READS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 fn load_stats_messages(
     provider: StatsProvider,
     session_path: &str,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    #[cfg(test)]
+    PROVIDER_STATS_READS
+        .lock()
+        .unwrap()
+        .push(session_path.to_owned());
     match provider {
         StatsProvider::Aider => providers::aider::load_messages(session_path),
         StatsProvider::AmazonQ => providers::amazon_q::load_messages(session_path),
@@ -1658,9 +1855,14 @@ fn load_stats_messages(
         StatsProvider::OpenHands => providers::openhands::load_messages(session_path),
         StatsProvider::OpenInterpreter => providers::openinterpreter::load_messages(session_path),
         StatsProvider::PearAI => providers::pearai::load_messages(session_path),
+        // Rolls subagent transcripts into their parent as sidechain usage.
+        StatsProvider::Qoder => providers::qoder::load_messages_with_subagents(session_path),
         StatsProvider::Qwen => providers::qwen::load_messages(session_path),
         // Rolls subagent runs into their parent as sidechain usage (#577).
         StatsProvider::Zcode => providers::zcode::load_messages_with_subagents(session_path),
+        StatsProvider::Hermes => providers::hermes::load_messages(session_path),
+        StatsProvider::ClaudeAi => providers::claude_ai::load_messages(session_path),
+        StatsProvider::CursorAcp => providers::cursor_acp::load_messages(session_path),
         StatsProvider::Trae => providers::trae::load_messages(session_path),
         StatsProvider::Vibe => providers::vibe::load_messages(session_path),
         StatsProvider::Zed => providers::zed::load_messages(session_path),
@@ -1688,6 +1890,12 @@ fn collect_provider_global_file_stats(
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> (Vec<SessionFileStats>, HashSet<String>) {
+    if matches!(
+        provider,
+        StatsProvider::Codex | StatsProvider::OpenInterpreter
+    ) {
+        return provider_cache::collect_rollouts(provider, mode, s_limit, e_limit);
+    }
     let mut project_keys = HashSet::new();
 
     if provider == StatsProvider::Cursor {
@@ -1695,17 +1903,13 @@ fn collect_provider_global_file_stats(
             return (Vec::new(), project_keys);
         };
         let mut all_stats = Vec::with_capacity(sessions.len());
-        for (project_display_name, messages) in sessions {
-            project_keys.insert(format!(
-                "cursor:{}",
-                project_display_name
-                    .strip_suffix(" [cursor]")
-                    .unwrap_or(&project_display_name)
-            ));
+        for session in sessions {
+            project_keys.insert(format!("cursor:{}", session.project_path));
             if let Some(stats) = build_global_session_file_stats_from_messages(
                 StatsProvider::Cursor,
-                project_display_name,
-                &messages,
+                session.project_name,
+                session.project_path,
+                &session.messages,
                 mode,
                 s_limit,
                 e_limit,
@@ -1717,26 +1921,24 @@ fn collect_provider_global_file_stats(
     }
 
     if provider == StatsProvider::Antigravity {
-        // Use the resolver that honors the external-state override so an
-        // external Antigravity root contributes to the global summary
-        // (the bare get_antigravity_root only returns the default path).
-        let Ok(root) = crate::commands::antigravity::resolve_antigravity_root()
-            .ok_or_else(|| "Cannot determine antigravity root directory".to_string())
+        // A CLI-only install has no desktop usage.jsonl. The CLI records
+        // real messages with per-turn usage in its own workspace namespace.
+        let mut all_stats = provider_cache::collect_antigravity_cli(
+            mode,
+            (s_limit.copied(), e_limit.copied()),
+            &mut project_keys,
+        );
+        let Some(sessions) = crate::commands::antigravity::resolve_antigravity_root()
+            .and_then(|root| providers::antigravity::load_desktop_sessions(&root).ok())
         else {
-            return (Vec::new(), project_keys);
+            return (all_stats, project_keys);
         };
-        let Ok(sessions) = providers::antigravity::load_sessions(&root.to_string_lossy(), false)
-        else {
-            return (Vec::new(), project_keys);
-        };
-        project_keys.insert(format!(
-            "{}:{}",
-            stats_provider_id(provider),
-            "Antigravity [antigravity]"
-        ));
-
-        let mut all_stats = Vec::new();
-        for session in &sessions {
+        for providers::antigravity::DesktopSession {
+            project_path,
+            session,
+        } in &sessions
+        {
+            project_keys.insert(format!("{}:{project_path}", stats_provider_id(provider)));
             let records = match load_antigravity_usage_records(&session.file_path) {
                 Ok(records) => records
                     .into_iter()
@@ -1751,7 +1953,8 @@ fn collect_provider_global_file_stats(
             }
 
             let mut stats = SessionFileStats {
-                project_name: "Antigravity [antigravity]".to_string(),
+                project_name: format!("{} [antigravity]", session.project_name),
+                project_path: project_path.clone(),
                 provider,
                 ..Default::default()
             };
@@ -1793,17 +1996,27 @@ fn collect_provider_global_file_stats(
                 stats.token_distribution.cache_read += cache_read_tokens;
                 stats.token_distribution.reasoning += record.reasoning_tokens;
 
-                let model_entry = stats
-                    .model_usage
-                    .entry(record.model.clone())
-                    .or_insert((0, 0, 0, 0, 0, 0, 0));
-                model_entry.0 += 1;
-                model_entry.1 += total_tokens;
-                model_entry.2 += input_tokens;
-                model_entry.3 += record.output_tokens;
-                model_entry.4 += cache_creation_tokens;
-                model_entry.5 += cache_read_tokens;
-                model_entry.6 += record.reasoning_tokens;
+                accumulate_model_usage(
+                    &mut stats.model_usage,
+                    &mut stats.model_context_usage,
+                    &mut stats.model_costs,
+                    ModelUsageUpdate {
+                        model_name: &record.model,
+                        service_tier: None,
+                        totals: (
+                            input_tokens,
+                            record.output_tokens,
+                            cache_creation_tokens,
+                            cache_read_tokens,
+                            record.reasoning_tokens,
+                            total_tokens,
+                        ),
+                        cache_creation_tokens_1h: 0,
+                        context_tokens: input_tokens + cache_creation_tokens + cache_read_tokens,
+                        source_cost: None,
+                        timestamp: Some(record.timestamp),
+                    },
+                );
 
                 let date = record.timestamp.format("%Y-%m-%d").to_string();
                 let daily_entry =
@@ -1828,13 +2041,13 @@ fn collect_provider_global_file_stats(
                 timestamps.push(record.timestamp);
                 if stats
                     .first_message
-                    .map_or(true, |current| record.timestamp < current)
+                    .is_none_or(|current| record.timestamp < current)
                 {
                     stats.first_message = Some(record.timestamp);
                 }
                 if stats
                     .last_message
-                    .map_or(true, |current| record.timestamp > current)
+                    .is_none_or(|current| record.timestamp > current)
                 {
                     stats.last_message = Some(record.timestamp);
                 }
@@ -1852,33 +2065,42 @@ fn collect_provider_global_file_stats(
 
     let provider_tag = stats_provider_id(provider);
 
-    // Collect all (project_display_name, session_file_path) pairs first
-    let mut session_tasks: Vec<(String, String)> = Vec::new();
+    // Keep the project identity, and the project's subagent tree, with every
+    // session while loading in parallel.
+    let mut trees: Vec<Option<SessionTree>> = Vec::with_capacity(projects.len());
+    let mut session_tasks: Vec<(String, String, crate::models::ClaudeSession, usize)> = Vec::new();
 
     for project in projects {
         let project_display_name = format!("{} [{}]", project.name, provider_tag);
         project_keys.insert(format!("{provider_tag}:{}", project.path));
 
         let sessions = load_stats_sessions(provider, &project.path).unwrap_or_default();
+        let tree_index = trees.len();
+        trees.push(load_stats_session_tree(provider, &project.path));
 
         for session in sessions {
-            session_tasks.push((project_display_name.clone(), session.file_path));
+            session_tasks.push((
+                project_display_name.clone(),
+                project.path.clone(),
+                session,
+                tree_index,
+            ));
         }
     }
 
-    // Process all sessions in parallel
+    let range = (s_limit.copied(), e_limit.copied());
+    let _reader = provider_cache::read_provider(provider);
     let all_stats: Vec<SessionFileStats> = session_tasks
         .par_iter()
-        .filter_map(|(project_name, file_path)| {
-            let messages = load_stats_messages(provider, file_path).unwrap_or_default();
-
-            build_global_session_file_stats_from_messages(
+        .filter_map(|(project_name, project_path, session, tree_index)| {
+            provider_cache::session_stats(
                 provider,
-                project_name.clone(),
-                &messages,
                 mode,
-                s_limit,
-                e_limit,
+                range,
+                project_name,
+                project_path,
+                session,
+                trees[*tree_index].as_ref(),
             )
         })
         .collect();
@@ -1906,22 +2128,26 @@ struct ProjectSessionFileStats {
 
 /// Process a session file into project-level stats.
 /// Served from the per-file daily-aggregate cache when possible; falls back
-/// to the full scan (see the `cache` module design note).
+/// to the full scan (see the `cache` module design note). Read inside `root`
+/// only, as [`process_session_file_for_global_stats`].
 fn process_session_file_for_project_stats(
     session_path: &PathBuf,
+    root: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<ProjectSessionFileStats> {
-    if let Some(aggregate) = cache::message_stats_cache().get_or_build(session_path, mode, || {
-        cache::build_message_file_aggregate(session_path, mode)
-    }) {
+    if let Some(aggregate) =
+        cache::message_stats_cache().get_or_build(session_path, root, mode, |file| {
+            cache::build_message_file_aggregate(file, mode)
+        })
+    {
         if let cache::Composed::Ready(stats) = cache::compose_project(&aggregate, s_limit, e_limit)
         {
             return stats;
         }
     }
-    scan_session_file_for_project_stats(session_path, mode, s_limit, e_limit)
+    scan_session_file_for_project_stats(session_path, root, mode, s_limit, e_limit)
 }
 
 /// Process a single session file for project stats
@@ -1929,11 +2155,12 @@ fn process_session_file_for_project_stats(
 /// Full-scan path for project stats (cache miss / non-composable date filter).
 fn scan_session_file_for_project_stats(
     session_path: &PathBuf,
+    root: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<ProjectSessionFileStats> {
-    let file = fs::File::open(session_path).ok()?;
+    let (file, _) = session_files::open_session_file(session_path, root).ok()?;
 
     // SAFETY: We're only reading the file, and the file handle is kept open
     // for the duration of the mmap's lifetime. Session files are append-only.
@@ -2013,6 +2240,7 @@ fn scan_session_file_for_project_stats(
                     cache_creation_tokens_1h,
                     context_tokens: usage_context_tokens(&usage),
                     source_cost: deduped_source_cost,
+                    timestamp: parsed_ts,
                 },
             );
         }
@@ -2528,11 +2756,39 @@ fn calculate_session_active_minutes(timestamps: &mut [DateTime<Utc>]) -> u32 {
 fn load_antigravity_usage_records(
     session_path: &str,
 ) -> Result<Vec<AntigravityUsageRecord>, String> {
-    let Some(usage_path) = providers::antigravity::resolve_usage_jsonl_path(session_path) else {
+    load_antigravity_usage_records_reporting(session_path, &ScanReport::default())
+}
+
+/// [`load_antigravity_usage_records`] for a caller that reports coverage: a
+/// session whose usage file is there but cannot be looked for is an error,
+/// not a session without usage (`providers::scan_report`).
+fn load_antigravity_usage_records_checked(
+    session_path: &str,
+) -> Result<Vec<AntigravityUsageRecord>, String> {
+    let report = ScanReport::default();
+    let records = load_antigravity_usage_records_reporting(session_path, &report)?;
+    if records.is_empty() && !report.is_empty() {
+        return Err(format!(
+            "cannot read the usage of {session_path}: {}",
+            report.into_unread().join("; ")
+        ));
+    }
+    Ok(records)
+}
+
+fn load_antigravity_usage_records_reporting(
+    session_path: &str,
+    report: &ScanReport,
+) -> Result<Vec<AntigravityUsageRecord>, String> {
+    let Some(usage_path) =
+        providers::antigravity::resolve_usage_jsonl_path_reporting(session_path, report)
+    else {
         return Ok(vec![]);
     };
 
-    let content = fs::read_to_string(&usage_path)
+    let mut content = String::new();
+    session_files::open_history_file(&usage_path)
+        .and_then(|mut file| std::io::Read::read_to_string(&mut file, &mut content))
         .map_err(|e| format!("Failed to read {}: {}", usage_path.display(), e))?;
     let mut records = Vec::new();
 
@@ -2661,11 +2917,13 @@ fn build_antigravity_session_token_stats(
                 cache_creation_tokens_1h: 0,
                 context_tokens: input_tokens + cache_creation_tokens + cache_read_tokens,
                 source_cost: None,
+                timestamp: Some(record.timestamp),
             },
         );
     }
 
     let stats = SessionTokenStats {
+        token_usage_recording: TokenUsageRecording::Unknown,
         session_id: session.actual_session_id.clone(),
         project_name: session.project_name.clone(),
         total_input_tokens: records
@@ -2715,6 +2973,7 @@ fn build_antigravity_session_token_stats(
             model_context_usage,
             model_costs,
         ),
+        subagent_stats: None,
     };
 
     Ok(Some((stats, records)))
@@ -2752,6 +3011,9 @@ struct ModelUsageUpdate<'a> {
     /// [`usage_context_tokens`]).
     context_tokens: u64,
     source_cost: Option<f64>,
+    /// Row timestamp: its UTC day picks the price table's rate period.
+    /// `None` prices the row at the model's latest rates.
+    timestamp: Option<DateTime<Utc>>,
 }
 
 fn accumulate_model_usage(
@@ -2767,6 +3029,7 @@ fn accumulate_model_usage(
         cache_creation_tokens_1h,
         context_tokens,
         source_cost,
+        timestamp,
     } = update;
     let (
         input_tokens,
@@ -2788,12 +3051,14 @@ fn accumulate_model_usage(
     entry.5 += cache_read_tokens;
     entry.6 += reasoning_tokens;
     let context_tier = context_tier_min_tokens(model_name, context_tokens);
+    let rates_until = rate_period_until(model_name, timestamp);
     let context = model_context_usage
         .entry(model_key.clone())
         .or_default()
-        .entry(context_tier)
+        .entry((rates_until, context_tier))
         .or_insert_with(|| ModelContextStats {
             min_context_tokens: context_tier,
+            rates_until: rates_until.map(str::to_string),
             ..Default::default()
         });
     let cache_creation_tokens_1h = cache_creation_tokens_1h.min(cache_creation_tokens);
@@ -2812,13 +3077,14 @@ fn accumulate_model_usage(
 
 fn merge_model_context_usage(target: &mut ModelContextUsageMap, source: &ModelContextUsageMap) {
     for (model, buckets) in source {
-        for (min_context_tokens, values) in buckets {
+        for (key, values) in buckets {
             let entry = target
                 .entry(model.clone())
                 .or_default()
-                .entry(*min_context_tokens)
+                .entry(*key)
                 .or_insert_with(|| ModelContextStats {
-                    min_context_tokens: *min_context_tokens,
+                    min_context_tokens: key.1,
+                    rates_until: key.0.map(str::to_string),
                     ..Default::default()
                 });
             entry.token_count += values.token_count;
@@ -2862,7 +3128,7 @@ fn build_model_stats(
                     .get(&model_key)
                     .map(|buckets| buckets.values().cloned().collect::<Vec<_>>())
                     .unwrap_or_default();
-                context_breakdown.sort_by_key(|bucket| bucket.min_context_tokens);
+                context_breakdown.sort_by(cmp_context_buckets);
                 ModelStats {
                     provider_id: Some(provider_id.clone()),
                     model_name: model_name.to_string(),
@@ -2912,6 +3178,7 @@ fn merge_model_stats(
             );
             let fallback = ModelContextStats {
                 min_context_tokens: context_tier,
+                rates_until: None,
                 token_count: model.token_count,
                 input_tokens: model.input_tokens,
                 output_tokens: model.output_tokens,
@@ -2924,7 +3191,7 @@ fn merge_model_stats(
             model_context_usage
                 .entry(model_key)
                 .or_default()
-                .entry(context_tier)
+                .entry((None, context_tier))
                 .and_modify(|entry| {
                     entry.token_count += fallback.token_count;
                     entry.input_tokens += fallback.input_tokens;
@@ -2940,7 +3207,7 @@ fn merge_model_stats(
                 model_context_usage
                     .entry(model_key.clone())
                     .or_default()
-                    .entry(context.min_context_tokens)
+                    .entry(context_bucket_key(&context))
                     .and_modify(|entry| {
                         entry.token_count += context.token_count;
                         entry.input_tokens += context.input_tokens;
@@ -3076,6 +3343,9 @@ fn resolve_provider_project_name(provider: StatsProvider, project_path: &str) ->
                 .unwrap_or_else(|| project_path.to_string())
         }
         StatsProvider::Antigravity => {
+            if let Some(workspace) = project_path.strip_prefix(providers::antigravity_cli::SCHEME) {
+                return providers::antigravity_cli::project_name_for_workspace(workspace);
+            }
             if let Ok(projects) = providers::antigravity::scan_projects() {
                 if let Some(project) = projects.into_iter().find(|p| p.path == project_path) {
                     return project.name;
@@ -3160,6 +3430,10 @@ fn resolve_provider_project_name(provider: StatsProvider, project_path: &str) ->
         | StatsProvider::Kiro
         | StatsProvider::Llm
         | StatsProvider::Zcode => fallback_provider_name(provider, project_path),
+        StatsProvider::Hermes => providers::hermes::project_name(project_path),
+        StatsProvider::ClaudeAi => providers::claude_ai::project_name(project_path),
+        StatsProvider::Qoder => providers::qoder::project_name(project_path),
+        StatsProvider::CursorAcp => providers::cursor_acp::project_name(project_path),
     }
 }
 
@@ -3222,18 +3496,8 @@ fn resolve_provider_project_name_from_session(
             }
             "codebuddy".to_string()
         }
-        StatsProvider::Codex => {
-            if let Ok(projects) = providers::codex::scan_projects() {
-                for project in projects {
-                    if let Ok(sessions) = providers::codex::load_sessions(&project.path, false) {
-                        if sessions.iter().any(|s| s.file_path == session_path) {
-                            return project.name;
-                        }
-                    }
-                }
-            }
-            "codex".to_string()
-        }
+        StatsProvider::Codex => providers::codex::session_project(session_path)
+            .map_or_else(|| "codex".to_string(), |(name, _)| name),
         StatsProvider::Grok => {
             if let Some(project_dir) = Path::new(session_path).parent() {
                 let project_path = format!("grok://{}", project_dir.to_string_lossy());
@@ -3259,7 +3523,19 @@ fn resolve_provider_project_name_from_session(
             }
             "kimi".to_string()
         }
-        StatsProvider::Antigravity => "Antigravity".to_string(),
+        StatsProvider::Antigravity => {
+            if let (Some(root), Some(id)) = (
+                providers::antigravity_cli::default_root(),
+                Path::new(session_path).file_name().and_then(|n| n.to_str()),
+            ) {
+                if providers::antigravity_cli::owns_session_path(session_path) {
+                    let project =
+                        providers::antigravity_cli::project_path_for_conversation(&root, id);
+                    return resolve_provider_project_name(provider, &project);
+                }
+            }
+            "Antigravity".to_string()
+        }
         StatsProvider::Copilot => {
             if let Ok(projects) = providers::copilot::scan_projects() {
                 for project in projects {
@@ -3320,9 +3596,10 @@ fn resolve_provider_project_name_from_session(
             }
             "Cursor".to_string()
         }
+        StatsProvider::Cline => providers::cline::project_name_for_session(session_path)
+            .unwrap_or_else(|| fallback_provider_name(provider, session_path)),
         StatsProvider::Aider
         | StatsProvider::AmazonQ
-        | StatsProvider::Cline
         | StatsProvider::Continue
         | StatsProvider::OpenHands
         | StatsProvider::OpenInterpreter
@@ -3337,6 +3614,10 @@ fn resolve_provider_project_name_from_session(
         | StatsProvider::Kiro
         | StatsProvider::Llm
         | StatsProvider::Zcode => fallback_provider_name(provider, session_path),
+        StatsProvider::Hermes => providers::hermes::project_name_for_session(session_path),
+        StatsProvider::ClaudeAi => providers::claude_ai::project_name_for_session(session_path),
+        StatsProvider::Qoder => providers::qoder::project_name_for_session(session_path),
+        StatsProvider::CursorAcp => providers::cursor_acp::project_name_for_session(session_path),
         StatsProvider::Claude => "unknown".to_string(),
     }
 }
@@ -3349,12 +3630,49 @@ fn load_provider_sessions_for_stats(
     load_stats_sessions(provider, project_path)
 }
 
-/// Load messages for a provider-specific stats request.
-fn load_provider_messages_for_stats(
+/// How a project's listed sessions nest, for a provider that lists its
+/// subagent runs as sessions of their own (`OpenCode`, Kilo:
+/// `session.parent_id`). `None` for every other provider: Claude's subagent
+/// transcripts and Z Code's runs are never listed as sessions.
+fn load_stats_session_tree(provider: StatsProvider, project_path: &str) -> Option<SessionTree> {
+    match provider {
+        StatsProvider::OpenCode => Some(providers::opencode::load_session_tree(project_path)),
+        StatsProvider::Kilo => Some(providers::kilo::load_session_tree(project_path)),
+        _ => None,
+    }
+}
+
+/// The messages a listed session contributes to project and global stats,
+/// the same ones `get_session_token_stats` counts for it, so per-session
+/// items add up to the project and global totals (#577). `None` for a
+/// subagent run listed as its own session: its usage is counted under the
+/// top-level session that spawned it, as that session's sidechain
+/// (`billing_total` only).
+fn load_stats_session_messages(
     provider: StatsProvider,
+    tree: Option<&SessionTree>,
     session: &crate::models::ClaudeSession,
-) -> Result<Vec<ClaudeMessage>, String> {
-    load_stats_messages(provider, &session.file_path)
+    mode: StatsMode,
+) -> Result<Option<Vec<ClaudeMessage>>, String> {
+    let Some(tree) = tree else {
+        return load_stats_messages(provider, &session.file_path).map(Some);
+    };
+    if tree.is_subagent_run(&session.actual_session_id) {
+        return Ok(None);
+    }
+    let mut messages = load_stats_messages(provider, &session.file_path)?;
+    if mode.include_sidechain() {
+        messages.extend(match provider {
+            StatsProvider::OpenCode => {
+                providers::opencode::load_tree_subagent_messages(tree, &session.file_path)
+            }
+            StatsProvider::Kilo => {
+                providers::kilo::load_tree_subagent_messages(tree, &session.file_path)
+            }
+            _ => Vec::new(),
+        });
+    }
+    Ok(Some(messages))
 }
 
 struct SessionTokenStatsOptions {
@@ -3457,6 +3775,7 @@ fn build_session_token_stats_from_messages(
                     cache_creation_tokens_1h,
                     context_tokens: usage_context_tokens(&usage),
                     source_cost: deduped_source_cost,
+                    timestamp: parsed_timestamp,
                 },
             );
         }
@@ -3467,11 +3786,11 @@ fn build_session_token_stats_from_messages(
         total_reasoning_tokens += reasoning_tokens;
 
         if let Some(ts) = parsed_timestamp {
-            if first_time.map_or(true, |current| ts < current) {
+            if first_time.is_none_or(|current| ts < current) {
                 first_time = Some(ts);
                 first_time_raw = Some(message.timestamp.clone());
             }
-            if last_time.map_or(true, |current| ts > current) {
+            if last_time.is_none_or(|current| ts > current) {
                 last_time = Some(ts);
                 last_time_raw = Some(message.timestamp.clone());
             }
@@ -3490,6 +3809,7 @@ fn build_session_token_stats_from_messages(
     }
 
     Some(SessionTokenStats {
+        token_usage_recording: TokenUsageRecording::Unknown,
         session_id,
         project_name,
         total_input_tokens,
@@ -3509,6 +3829,7 @@ fn build_session_token_stats_from_messages(
             model_context_usage,
             model_costs,
         ),
+        subagent_stats: None,
     })
 }
 
@@ -3522,7 +3843,7 @@ fn get_provider_project_token_stats(
     end_date: Option<String>,
     mode: StatsMode,
 ) -> Result<PaginatedTokenStats, String> {
-    if provider == StatsProvider::Antigravity {
+    if uses_desktop_usage_records(provider, project_path) {
         let sessions = load_provider_sessions_for_stats(provider, project_path)?;
         let s_limit = parse_date_limit(start_date, "start_date");
         let e_limit = parse_date_limit(end_date, "end_date");
@@ -3560,11 +3881,15 @@ fn get_provider_project_token_stats(
     let project_name = resolve_provider_project_name(provider, project_path);
     let mut all_stats = Vec::new();
     let sessions = load_provider_sessions_for_stats(provider, project_path)?;
+    let tree = load_stats_session_tree(provider, project_path);
     let s_limit = parse_date_limit(start_date, "start_date");
     let e_limit = parse_date_limit(end_date, "end_date");
 
     for session in &sessions {
-        let messages = load_provider_messages_for_stats(provider, session)?;
+        let Some(messages) = load_stats_session_messages(provider, tree.as_ref(), session, mode)?
+        else {
+            continue;
+        };
         if let Some(stats) = build_session_token_stats_from_messages(
             SessionTokenStatsOptions {
                 provider,
@@ -3611,7 +3936,7 @@ fn get_provider_project_stats_summary(
     end_date: Option<String>,
     mode: StatsMode,
 ) -> Result<ProjectStatsSummary, String> {
-    if provider == StatsProvider::Antigravity {
+    if uses_desktop_usage_records(provider, project_path) {
         let sessions = load_provider_sessions_for_stats(provider, project_path)?;
         let s_limit = parse_date_limit(start_date, "start_date");
         let e_limit = parse_date_limit(end_date, "end_date");
@@ -3772,6 +4097,7 @@ fn get_provider_project_stats_summary(
 
     let project_name = resolve_provider_project_name(provider, project_path);
     let sessions = load_provider_sessions_for_stats(provider, project_path)?;
+    let tree = load_stats_session_tree(provider, project_path);
     let s_limit = parse_date_limit(start_date, "start_date");
     let e_limit = parse_date_limit(end_date, "end_date");
 
@@ -3787,7 +4113,10 @@ fn get_provider_project_stats_summary(
     let mut activity_map: HashMap<(u8, u8), (u32, u64)> = HashMap::new();
 
     for session in &sessions {
-        let messages = load_provider_messages_for_stats(provider, session)?;
+        let Some(messages) = load_stats_session_messages(provider, tree.as_ref(), session, mode)?
+        else {
+            continue;
+        };
         if messages.is_empty() {
             continue;
         }
@@ -3853,6 +4182,7 @@ fn get_provider_project_stats_summary(
                         cache_creation_tokens_1h,
                         context_tokens: usage_context_tokens(&usage),
                         source_cost: deduped_source_cost,
+                        timestamp: parsed_ts,
                     },
                 );
             }
@@ -3974,7 +4304,7 @@ fn get_provider_session_comparison(
     start_date: Option<String>,
     end_date: Option<String>,
 ) -> Result<SessionComparison, String> {
-    if provider == StatsProvider::Antigravity {
+    if uses_desktop_usage_records(provider, project_path) {
         let sessions = load_provider_sessions_for_stats(provider, project_path)?;
         let s_limit = parse_date_limit(start_date, "start_date");
         let e_limit = parse_date_limit(end_date, "end_date");
@@ -4066,12 +4396,16 @@ fn get_provider_session_comparison(
     }
 
     let sessions = load_provider_sessions_for_stats(provider, project_path)?;
+    let tree = load_stats_session_tree(provider, project_path);
     let mut all_sessions: Vec<SessionComparisonStats> = Vec::new();
     let s_limit = parse_date_limit(start_date, "start_date");
     let e_limit = parse_date_limit(end_date, "end_date");
 
     for session in &sessions {
-        let messages = load_provider_messages_for_stats(provider, session)?;
+        let Some(messages) = load_stats_session_messages(provider, tree.as_ref(), session, mode)?
+        else {
+            continue;
+        };
         if messages.is_empty() {
             continue;
         }
@@ -4106,10 +4440,10 @@ fn get_provider_session_comparison(
             total_tokens += tokens;
 
             if let Some(ts) = parsed_ts {
-                if first_time.map_or(true, |current| ts < current) {
+                if first_time.is_none_or(|current| ts < current) {
                     first_time = Some(ts);
                 }
-                if last_time.map_or(true, |current| ts > current) {
+                if last_time.is_none_or(|current| ts > current) {
                     last_time = Some(ts);
                 }
             }
@@ -4192,6 +4526,24 @@ pub async fn get_session_token_stats(
     end_date: Option<String>,
     stats_mode: Option<String>,
 ) -> Result<SessionTokenStats, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_session_token_stats_blocking(session_path, start_date, end_date, stats_mode)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn get_session_token_stats_blocking(
+    session_path: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    stats_mode: Option<String>,
+) -> Result<SessionTokenStats, String> {
+    // A prompt-history session (#764) recorded no usage: its replies were
+    // deleted with the transcript.
+    if crate::commands::session::prompt_history::is_session_path(&session_path) {
+        return crate::commands::session::prompt_history::session_token_stats(&session_path);
+    }
     let start = std::time::Instant::now();
     let mode = parse_stats_mode(stats_mode);
     let provider = detect_session_provider(&session_path);
@@ -4199,7 +4551,9 @@ pub async fn get_session_token_stats(
     let e_limit = parse_date_limit(end_date, "end_date");
 
     if provider != StatsProvider::Claude {
-        if provider == StatsProvider::Antigravity {
+        if provider == StatsProvider::Antigravity
+            && !providers::antigravity_cli::owns_session_path(&session_path)
+        {
             let session_dir = PathBuf::from(&session_path);
             let session_id = session_dir
                 .file_name()
@@ -4226,7 +4580,7 @@ pub async fn get_session_token_stats(
             .ok_or_else(|| "No valid messages found in session".to_string());
         }
 
-        let messages = load_stats_messages(provider, &session_path)?;
+        let mut messages = load_stats_messages(provider, &session_path)?;
 
         let session_id = messages
             .first()
@@ -4234,7 +4588,24 @@ pub async fn get_session_token_stats(
             .unwrap_or_else(|| session_path.clone());
         let project_name = resolve_provider_project_name_from_session(provider, &session_path);
 
-        return build_session_token_stats_from_messages(
+        // Subagent runs stored as child sessions are billed sidechain usage:
+        // folded into `billing_total` only, like Claude's subagent
+        // transcripts (#577).
+        let subagent_messages = if mode.include_sidechain() {
+            load_subagent_stats_messages(provider, &session_path)
+        } else {
+            Vec::new()
+        };
+        let subagent_stats = subagent_stats_from_messages(
+            provider,
+            mode,
+            &subagent_messages,
+            s_limit.as_ref(),
+            e_limit.as_ref(),
+        );
+        messages.extend(subagent_messages);
+
+        let mut stats = build_session_token_stats_from_messages(
             SessionTokenStatsOptions {
                 provider,
                 session_id,
@@ -4253,12 +4624,22 @@ pub async fn get_session_token_stats(
                 e_limit.as_ref(),
             )
         })
-        .ok_or_else(|| "No valid messages found in session".to_string());
+        .ok_or_else(|| "No valid messages found in session".to_string())?;
+        stats.subagent_stats = subagent_stats;
+        return Ok(stats);
     }
 
+    // The session opens as a regular file inside its own folder, or the
+    // command says why not: a FIFO named like the session no longer stalls
+    // it, and a folder is refused instead of read as an empty session (#700).
+    // Its subagent transcripts are read inside the same folder.
     let session_path_buf = PathBuf::from(&session_path);
+    let root = session_files::own_folder(&session_path_buf)
+        .map_err(|e| format!("{}: {e}", session_path_buf.display()))?;
+    session_files::open_session_file(&session_path_buf, &root)?;
     let stats = extract_session_token_stats_sync(
         &session_path_buf,
+        &root,
         mode,
         s_limit.as_ref(),
         e_limit.as_ref(),
@@ -4282,6 +4663,66 @@ pub async fn get_session_token_stats(
     Ok(stats)
 }
 
+/// Messages of the subagent runs a provider stores as separate child sessions
+/// (`OpenCode` and Kilo: `session.parent_id`), marked as sidechain. Claude
+/// subagent transcripts are folded in by `extract_session_token_stats_sync`
+/// and Z Code's by `load_stats_messages`; other providers have none.
+fn load_subagent_stats_messages(provider: StatsProvider, session_path: &str) -> Vec<ClaudeMessage> {
+    match provider {
+        StatsProvider::OpenCode => providers::opencode::load_subagent_messages(session_path),
+        StatsProvider::Kilo => providers::kilo::load_subagent_messages(session_path),
+        _ => Vec::new(),
+    }
+}
+
+/// The subagent share of a session's billing totals, using the same
+/// token-extraction and dedup rules as the session itself. `session_count`
+/// counts only the runs with a message inside the date filter, so it matches
+/// the totals shown beside it.
+fn subagent_stats_from_messages(
+    provider: StatsProvider,
+    mode: StatsMode,
+    messages: &[ClaudeMessage],
+    s_limit: Option<&DateTime<Utc>>,
+    e_limit: Option<&DateTime<Utc>>,
+) -> Option<SubagentTokenStats> {
+    let session_count = messages
+        .iter()
+        .filter(|message| {
+            is_within_date_limits(parse_timestamp_utc(&message.timestamp), s_limit, e_limit)
+                && should_include_stats_message(message, mode)
+        })
+        .map(|message| message.session_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    if session_count == 0 {
+        return None;
+    }
+    let stats = build_session_token_stats_from_messages(
+        SessionTokenStatsOptions {
+            provider,
+            session_id: String::new(),
+            project_name: String::new(),
+            summary: None,
+            mode,
+            start_date: s_limit.copied(),
+            end_date: e_limit.copied(),
+        },
+        messages,
+    )?;
+    Some(SubagentTokenStats {
+        session_count,
+        message_count: stats.message_count,
+        total_input_tokens: stats.total_input_tokens,
+        total_output_tokens: stats.total_output_tokens,
+        total_cache_creation_tokens: stats.total_cache_creation_tokens,
+        total_cache_read_tokens: stats.total_cache_read_tokens,
+        total_reasoning_tokens: stats.total_reasoning_tokens,
+        total_tokens: stats.total_tokens,
+        model_distribution: stats.model_distribution,
+    })
+}
+
 /// Paginated response for project token stats
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PaginatedTokenStats {
@@ -4299,6 +4740,7 @@ pub struct PaginatedTokenStats {
 /// success rates are derived.
 #[derive(Debug, Default)]
 pub(super) struct SessionTokenAccum {
+    recording: TokenRecordingEvidence,
     pub(super) session_id: String,
     pub(super) summary: Option<String>,
     pub(super) input_tokens: u64,
@@ -4317,21 +4759,13 @@ pub(super) struct SessionTokenAccum {
 
 impl SessionTokenAccum {
     pub(super) fn observe_first(&mut self, ts: DateTime<Utc>, raw: &str) {
-        if self
-            .first
-            .as_ref()
-            .map_or(true, |(current, _)| ts < *current)
-        {
+        if self.first.as_ref().is_none_or(|(current, _)| ts < *current) {
             self.first = Some((ts, raw.to_string()));
         }
     }
 
     pub(super) fn observe_last(&mut self, ts: DateTime<Utc>, raw: &str) {
-        if self
-            .last
-            .as_ref()
-            .map_or(true, |(current, _)| ts > *current)
-        {
+        if self.last.as_ref().is_none_or(|(current, _)| ts > *current) {
             self.last = Some((ts, raw.to_string()));
         }
     }
@@ -4339,6 +4773,7 @@ impl SessionTokenAccum {
     /// Fold another transcript of the same session into this one. Identity
     /// (`session_id`, `summary`) stays with `self`, the main transcript.
     fn merge(&mut self, other: SessionTokenAccum) {
+        self.recording.merge(other.recording);
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
         self.cache_creation_tokens += other.cache_creation_tokens;
@@ -4369,6 +4804,7 @@ impl SessionTokenAccum {
             + self.cache_read_tokens
             + self.reasoning_tokens;
         SessionTokenStats {
+            token_usage_recording: self.recording.finish(),
             session_id: self.session_id,
             project_name,
             total_input_tokens: self.input_tokens,
@@ -4391,6 +4827,7 @@ impl SessionTokenAccum {
                 self.model_context_usage,
                 self.model_costs,
             ),
+            subagent_stats: None,
             // Unsorted, as both producers always emitted it.
             most_used_tools: self
                 .tool_usage
@@ -4415,18 +4852,19 @@ impl SessionTokenAccum {
 /// `SubAgent Sessions` panel finds them, never through a symlinked folder:
 /// `session_files::regular_subagent_files`) are folded in, since their usage is
 /// billed sidechain usage; under `conversation_only` only the session's own
-/// transcript counts (#577).
+/// transcript counts (#577). Every transcript is read inside `root`.
 fn extract_session_token_stats_sync(
     session_path: &PathBuf,
+    root: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<SessionTokenStats> {
-    let mut accum = extract_session_token_accum_sync(session_path, mode, s_limit, e_limit);
+    let mut accum = extract_session_token_accum_sync(session_path, root, mode, s_limit, e_limit);
     if mode.include_sidechain() {
         for subagent_path in session_files::regular_subagent_files(session_path) {
             let Some(subagent) =
-                extract_session_token_accum_sync(&subagent_path, mode, s_limit, e_limit)
+                extract_session_token_accum_sync(&subagent_path, root, mode, s_limit, e_limit)
             else {
                 continue;
             };
@@ -4444,20 +4882,23 @@ fn extract_session_token_stats_sync(
 /// `cache` module design note).
 fn extract_session_token_accum_sync(
     session_path: &PathBuf,
+    root: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<SessionTokenAccum> {
-    if let Some(aggregate) = cache::message_stats_cache().get_or_build(session_path, mode, || {
-        cache::build_message_file_aggregate(session_path, mode)
-    }) {
+    if let Some(aggregate) =
+        cache::message_stats_cache().get_or_build(session_path, root, mode, |file| {
+            cache::build_message_file_aggregate(file, mode)
+        })
+    {
         if let cache::Composed::Ready(accum) =
             cache::compose_session_token_accum(&aggregate, s_limit, e_limit)
         {
             return accum;
         }
     }
-    scan_session_token_accum(session_path, mode, s_limit, e_limit)
+    scan_session_token_accum(session_path, root, mode, s_limit, e_limit)
 }
 
 /// Full-scan session token stats for one transcript, finalised (the cache
@@ -4465,11 +4906,12 @@ fn extract_session_token_accum_sync(
 #[cfg(test)]
 fn scan_session_token_stats(
     session_path: &PathBuf,
+    root: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<SessionTokenStats> {
-    scan_session_token_accum(session_path, mode, s_limit, e_limit)
+    scan_session_token_accum(session_path, root, mode, s_limit, e_limit)
         .map(|accum| accum.into_stats(claude_session_project_name(session_path)))
 }
 
@@ -4478,11 +4920,12 @@ fn scan_session_token_stats(
 #[allow(unsafe_code)] // Required for mmap performance optimization
 fn scan_session_token_accum(
     session_path: &PathBuf,
+    root: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<SessionTokenAccum> {
-    let file = fs::File::open(session_path).ok()?;
+    let (file, _) = session_files::open_session_file(session_path, root).ok()?;
 
     // SAFETY: We're only reading the file, and the file handle is kept open
     // for the duration of the mmap's lifetime. Session files are append-only.
@@ -4529,6 +4972,8 @@ fn scan_session_token_accum(
 
         accum.message_count += 1;
 
+        accum.recording.observe(&message);
+
         let UsageGrowth {
             totals:
                 (
@@ -4568,6 +5013,7 @@ fn scan_session_token_accum(
                     cache_creation_tokens_1h,
                     context_tokens: usage_context_tokens(&usage),
                     source_cost: deduped_source_cost,
+                    timestamp: parsed_timestamp,
                 },
             );
         }
@@ -4604,6 +5050,28 @@ pub async fn get_project_token_stats(
     end_date: Option<String>,
     stats_mode: Option<String>,
 ) -> Result<PaginatedTokenStats, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_project_token_stats_blocking(
+            project_path,
+            offset,
+            limit,
+            start_date,
+            end_date,
+            stats_mode,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn get_project_token_stats_blocking(
+    project_path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    stats_mode: Option<String>,
+) -> Result<PaginatedTokenStats, String> {
     let mode = parse_stats_mode(stats_mode);
     let provider = detect_project_provider(&project_path);
     if provider != StatsProvider::Claude {
@@ -4633,8 +5101,8 @@ pub async fn get_project_token_stats(
 
     // Collect all session files; subagent transcripts are folded into their
     // owning session's item rather than listed as sessions (#577).
-    let session_files: Vec<PathBuf> =
-        claude_session_heads(claude_project_session_files(&project_path_buf));
+    let project = claude_project_session_files(&project_path_buf);
+    let session_files: Vec<PathBuf> = claude_session_heads(project.files);
 
     #[cfg(debug_assertions)]
     let scan_time = start.elapsed();
@@ -4647,7 +5115,13 @@ pub async fn get_project_token_stats(
     let all_stats: Vec<SessionTokenStats> = session_files
         .par_iter()
         .filter_map(|path| {
-            extract_session_token_stats_sync(path, mode, s_limit.as_ref(), e_limit.as_ref())
+            extract_session_token_stats_sync(
+                path,
+                &project.root,
+                mode,
+                s_limit.as_ref(),
+                e_limit.as_ref(),
+            )
         })
         .collect();
 
@@ -4694,6 +5168,19 @@ pub async fn get_project_stats_summary(
     end_date: Option<String>,
     stats_mode: Option<String>,
 ) -> Result<ProjectStatsSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_project_stats_summary_blocking(project_path, start_date, end_date, stats_mode)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn get_project_stats_summary_blocking(
+    project_path: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    stats_mode: Option<String>,
+) -> Result<ProjectStatsSummary, String> {
     let mode = parse_stats_mode(stats_mode);
     let provider = detect_project_provider(&project_path);
     if provider != StatsProvider::Claude {
@@ -4725,7 +5212,8 @@ pub async fn get_project_stats_summary(
     let e_limit = parse_date_limit(end_date, "end_date");
 
     // Phase 1: Collect all session files
-    let session_files: Vec<PathBuf> = claude_project_session_files(&project_path_buf);
+    let project = claude_project_session_files(&project_path_buf);
+    let session_files: Vec<PathBuf> = project.files;
     let scan_time = start.elapsed();
 
     // Subagent transcripts count toward the project's usage but belong to
@@ -4747,8 +5235,14 @@ pub async fn get_project_stats_summary(
     let file_stats: Vec<(PathBuf, ProjectSessionFileStats)> = session_files
         .par_iter()
         .filter_map(|path| {
-            process_session_file_for_project_stats(path, mode, s_limit.as_ref(), e_limit.as_ref())
-                .map(|stats| (path.clone(), stats))
+            process_session_file_for_project_stats(
+                path,
+                &project.root,
+                mode,
+                s_limit.as_ref(),
+                e_limit.as_ref(),
+            )
+            .map(|stats| (path.clone(), stats))
         })
         .collect();
     let process_time = start.elapsed();
@@ -4958,16 +5452,44 @@ fn claude_session_heads(files: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A Claude project's logical identity and session files, plus the
+/// canonical directory every one of them is read inside.
+struct ProjectSessionFiles {
+    root: PathBuf,
+    project_path: PathBuf,
+    files: Vec<PathBuf>,
+}
+
 /// Every Claude session file under `project_dir` for the stats commands:
 /// regular files only, symlinks never followed (`session_files`); what the
-/// walk skipped or could not read is logged.
-fn claude_project_session_files(project_dir: &Path) -> Vec<PathBuf> {
+/// walk skipped or could not read is logged. `get_usage_breakdown` uses the
+/// same walk and reports the skipped part in its coverage. The root is
+/// resolved before the walk, so that a folder swapped for a link after the
+/// walk is not read through (#698).
+fn claude_project_session_files(project_dir: &Path) -> ProjectSessionFiles {
+    let root = match fs::canonicalize(project_dir) {
+        Ok(root) => root,
+        Err(error) => {
+            log::warn!("stats: cannot read {}: {error}", project_dir.display());
+            return ProjectSessionFiles {
+                root: project_dir.to_path_buf(),
+                project_path: project_dir.to_path_buf(),
+                files: Vec::new(),
+            };
+        }
+    };
     let walk = session_files::walk_session_files(project_dir);
     log_skipped_history(project_dir, &walk.links, &walk.errors);
-    walk.files
+    let files = walk
+        .files
         .into_iter()
         .filter(|path| session_files::is_regular_file(path))
-        .collect()
+        .collect();
+    ProjectSessionFiles {
+        root,
+        project_path: project_dir.to_path_buf(),
+        files,
+    }
 }
 
 fn log_skipped_history(dir: &Path, links: &[PathBuf], errors: &[String]) {
@@ -4985,18 +5507,20 @@ fn log_skipped_history(dir: &Path, links: &[PathBuf], errors: &[String]) {
 
 /// Comparison stats for one Claude session, with its subagent transcripts'
 /// tokens and messages folded in under `billing_total` (#577), never through
-/// a symlinked folder (`session_files::regular_subagent_files`).
+/// a symlinked folder (`session_files::regular_subagent_files`). Every
+/// transcript is read inside `root`.
 fn session_comparison_with_subagents(
     session_path: &PathBuf,
+    root: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<SessionComparisonStats> {
-    let mut stats = process_session_file_for_comparison(session_path, mode, s_limit, e_limit);
+    let mut stats = process_session_file_for_comparison(session_path, root, mode, s_limit, e_limit);
     if mode.include_sidechain() {
         for subagent_path in session_files::regular_subagent_files(session_path) {
             let Some(subagent) =
-                process_session_file_for_comparison(&subagent_path, mode, s_limit, e_limit)
+                process_session_file_for_comparison(&subagent_path, root, mode, s_limit, e_limit)
             else {
                 continue;
             };
@@ -5017,20 +5541,23 @@ fn session_comparison_with_subagents(
 /// to the full scan (see the `cache` module design note).
 fn process_session_file_for_comparison(
     session_path: &PathBuf,
+    root: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<SessionComparisonStats> {
-    if let Some(aggregate) = cache::message_stats_cache().get_or_build(session_path, mode, || {
-        cache::build_message_file_aggregate(session_path, mode)
-    }) {
+    if let Some(aggregate) =
+        cache::message_stats_cache().get_or_build(session_path, root, mode, |file| {
+            cache::build_message_file_aggregate(file, mode)
+        })
+    {
         if let cache::Composed::Ready(stats) =
             cache::compose_comparison(&aggregate, s_limit, e_limit)
         {
             return stats;
         }
     }
-    scan_session_file_for_comparison(session_path, mode, s_limit, e_limit)
+    scan_session_file_for_comparison(session_path, root, mode, s_limit, e_limit)
 }
 
 /// Process a single session file for comparison stats (lightweight)
@@ -5038,11 +5565,12 @@ fn process_session_file_for_comparison(
 /// Full-scan path for comparison stats (cache miss / non-composable filter).
 fn scan_session_file_for_comparison(
     session_path: &PathBuf,
+    root: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Option<SessionComparisonStats> {
-    let file = fs::File::open(session_path).ok()?;
+    let (file, _) = session_files::open_session_file(session_path, root).ok()?;
 
     // SAFETY: We're only reading the file, and the file handle is kept open
     // for the duration of the mmap's lifetime. Session files are append-only.
@@ -5097,13 +5625,13 @@ fn scan_session_file_for_comparison(
         if let Some(timestamp) = parsed_ts {
             if first_time
                 .as_ref()
-                .map_or(true, |current| timestamp < *current)
+                .is_none_or(|current| timestamp < *current)
             {
                 first_time = Some(timestamp);
             }
             if last_time
                 .as_ref()
-                .map_or(true, |current| timestamp > *current)
+                .is_none_or(|current| timestamp > *current)
             {
                 last_time = Some(timestamp);
             }
@@ -5132,6 +5660,20 @@ pub async fn get_session_comparison(
     end_date: Option<String>,
     stats_mode: Option<String>,
 ) -> Result<SessionComparison, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_session_comparison_blocking(session_id, project_path, start_date, end_date, stats_mode)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn get_session_comparison_blocking(
+    session_id: String,
+    project_path: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    stats_mode: Option<String>,
+) -> Result<SessionComparison, String> {
     let mode = parse_stats_mode(stats_mode);
     let provider = detect_project_provider(&project_path);
     if provider != StatsProvider::Claude {
@@ -5150,15 +5692,21 @@ pub async fn get_session_comparison(
     let e_limit = parse_date_limit(end_date, "end_date");
 
     // Phase 1: Collect all session files
-    let session_files: Vec<PathBuf> =
-        claude_session_heads(claude_project_session_files(Path::new(&project_path)));
+    let project = claude_project_session_files(Path::new(&project_path));
+    let session_files: Vec<PathBuf> = claude_session_heads(project.files);
     let scan_time = start.elapsed();
 
     // Phase 2: Process all session files in parallel with per-message date filtering
     let all_sessions: Vec<SessionComparisonStats> = session_files
         .par_iter()
         .filter_map(|path| {
-            session_comparison_with_subagents(path, mode, s_limit.as_ref(), e_limit.as_ref())
+            session_comparison_with_subagents(
+                path,
+                &project.root,
+                mode,
+                s_limit.as_ref(),
+                e_limit.as_ref(),
+            )
         })
         .collect();
     let process_time = start.elapsed();
@@ -5265,9 +5813,9 @@ impl TryFrom<RawLogEntry> for ClaudeMessage {
                 .unwrap_or_else(|| Utc::now().to_rfc3339()),
             message_type: log_entry.message_type.clone(),
             content: log_entry.message.map(|m| m.content).or(log_entry.content),
-            project_name: None,
             tool_use: log_entry.tool_use,
-            tool_use_result: log_entry.tool_use_result,
+            // Stats retains legacy null-as-absent semantics; the load API preserves raw null.
+            tool_use_result: log_entry.tool_use_result.filter(|value| !value.is_null()),
             is_sidechain: log_entry.is_sidechain,
             usage,
             role,
@@ -5294,7 +5842,7 @@ impl TryFrom<RawLogEntry> for ClaudeMessage {
             prevented_continuation: log_entry.prevented_continuation,
             compact_metadata: log_entry.compact_metadata,
             microcompact_metadata: log_entry.microcompact_metadata,
-            provider: None,
+            ..Default::default()
         })
     }
 }
@@ -5309,6 +5857,28 @@ pub async fn get_global_stats_summary(
     end_date: Option<String>,
     custom_claude_paths: Option<Vec<crate::commands::multi_provider::CustomClaudePathParam>>,
 ) -> Result<GlobalStatsSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_global_stats_summary_blocking(
+            claude_path,
+            active_providers,
+            stats_mode,
+            start_date,
+            end_date,
+            custom_claude_paths,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))
+}
+
+fn get_global_stats_summary_blocking(
+    claude_path: String,
+    active_providers: Option<Vec<String>>,
+    stats_mode: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    custom_claude_paths: Option<Vec<crate::commands::multi_provider::CustomClaudePathParam>>,
+) -> GlobalStatsSummary {
     let mode = parse_stats_mode(stats_mode);
     let providers_to_include = parse_active_stats_providers(active_providers);
     let s_limit = parse_date_limit(start_date, "global start_date");
@@ -5318,11 +5888,11 @@ pub async fn get_global_stats_summary(
     // Claude root AND any user-configured custom Claude directories (#362). Without
     // the custom roots the global summary undercounts everything for users who added
     // extra Claude directories, even though the project list and search honor them.
-    let mut session_files: Vec<PathBuf> = Vec::new();
+    let mut projects: Vec<ProjectSessionFiles> = Vec::new();
     let mut project_names: HashSet<String> = HashSet::new();
 
     let collect_claude_base = |projects_path: &Path,
-                               session_files: &mut Vec<PathBuf>,
+                               projects: &mut Vec<ProjectSessionFiles>,
                                project_names: &mut HashSet<String>| {
         if !projects_path.exists() {
             return;
@@ -5337,13 +5907,8 @@ pub async fn get_global_stats_summary(
         };
         log_skipped_history(projects_path, &listing.links, &listing.errors);
         for project_path in listing.dirs {
-            let project_name = project_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Unknown")
-                .to_string();
-            project_names.insert(format!("claude:{project_name}"));
-            session_files.extend(claude_project_session_files(&project_path));
+            project_names.insert(format!("claude:{}", project_path.to_string_lossy()));
+            projects.push(claude_project_session_files(&project_path));
         }
     };
 
@@ -5351,11 +5916,7 @@ pub async fn get_global_stats_summary(
         // Empty is the default root, never a path relative to the working
         // directory (#693).
         if let Some(base) = crate::providers::claude::base_path_or_default(&claude_path) {
-            collect_claude_base(
-                &base.join("projects"),
-                &mut session_files,
-                &mut project_names,
-            );
+            collect_claude_base(&base.join("projects"), &mut projects, &mut project_names);
         }
 
         if let Some(ref custom_paths) = custom_claude_paths {
@@ -5365,11 +5926,7 @@ pub async fn get_global_stats_summary(
                     log::warn!("Skipping invalid custom Claude path for global stats: {e}");
                     continue;
                 }
-                collect_claude_base(
-                    &base.join("projects"),
-                    &mut session_files,
-                    &mut project_names,
-                );
+                collect_claude_base(&base.join("projects"), &mut projects, &mut project_names);
             }
         }
     }
@@ -5377,9 +5934,22 @@ pub async fn get_global_stats_summary(
     // Phase 2: Process all session files in parallel
     let s_ref = s_limit.as_ref();
     let e_ref = e_limit.as_ref();
+    let session_files: Vec<(&PathBuf, &Path, &Path)> = projects
+        .iter()
+        .flat_map(|project| {
+            let root = project.root.as_path();
+            let project_path = project.project_path.as_path();
+            project
+                .files
+                .iter()
+                .map(move |file| (file, root, project_path))
+        })
+        .collect();
     let mut file_stats: Vec<SessionFileStats> = session_files
         .par_iter()
-        .filter_map(|path| process_session_file_for_global_stats(path, mode, s_ref, e_ref))
+        .filter_map(|&(path, root, project_path)| {
+            process_session_file_for_global_stats(path, root, project_path, mode, s_ref, e_ref)
+        })
         .collect();
 
     if providers_to_include.contains(&StatsProvider::Codebuddy) {
@@ -5476,6 +6046,9 @@ pub async fn get_global_stats_summary(
     // Provider IDs that use the same normalized message pipeline as the
     // original stats providers. Keep this list explicit so adding a provider
     // to the enum cannot accidentally trigger an expensive scan twice.
+    // claude.ai exports are deliberately absent: they record no token usage,
+    // so their conversations are browsable and searchable but not counted
+    // in the global summary (#674).
     for provider in [
         StatsProvider::Aider,
         StatsProvider::AmazonQ,
@@ -5489,11 +6062,14 @@ pub async fn get_global_stats_summary(
         StatsProvider::OpenHands,
         StatsProvider::OpenInterpreter,
         StatsProvider::PearAI,
+        StatsProvider::Qoder,
         StatsProvider::Qwen,
         StatsProvider::Trae,
         StatsProvider::Vibe,
         StatsProvider::Zed,
         StatsProvider::Zcode,
+        StatsProvider::Hermes,
+        StatsProvider::CursorAcp,
     ] {
         if providers_to_include.contains(&provider) {
             let (provider_stats, provider_projects) =
@@ -5508,15 +6084,9 @@ pub async fn get_global_stats_summary(
         file_stats.retain(|s| s.total_messages > 0);
     }
 
-    let active_project_keys: HashSet<String> = file_stats
+    let active_project_keys: HashSet<(StatsProvider, String)> = file_stats
         .iter()
-        .map(|stats| {
-            format!(
-                "{}:{}",
-                stats_provider_id(stats.provider),
-                stats.project_name
-            )
-        })
+        .map(|stats| (stats.provider, stats.project_path.clone()))
         .collect();
 
     // Phase 3: Aggregate results
@@ -5530,10 +6100,12 @@ pub async fn get_global_stats_summary(
     let mut daily_stats_map: HashMap<String, DailyStats> = HashMap::new();
     let mut activity_map: HashMap<(u8, u8), (u32, u64)> = HashMap::new();
     let mut model_usage_map: HashMap<(StatsProvider, String), ModelUsageAggregate> = HashMap::new();
-    let mut model_context_map: HashMap<(StatsProvider, String), HashMap<u64, ModelContextStats>> =
-        HashMap::new();
+    let mut model_context_map: HashMap<
+        (StatsProvider, String),
+        HashMap<ContextBucketKey, ModelContextStats>,
+    > = HashMap::new();
     let mut model_cost_map: HashMap<(StatsProvider, String), f64> = HashMap::new();
-    let mut project_stats_map: HashMap<String, (u32, u32, u64)> = HashMap::new();
+    let mut project_stats_map: HashMap<(StatsProvider, String), ProjectRanking> = HashMap::new();
     let mut provider_stats_map: HashMap<StatsProvider, (u32, u32, u64)> = HashMap::new();
     let mut provider_projects_map: HashMap<StatsProvider, HashSet<String>> = HashMap::new();
     let mut global_first_message: Option<DateTime<Utc>> = None;
@@ -5542,6 +6114,7 @@ pub async fn get_global_stats_summary(
     for stats in file_stats {
         let provider = stats.provider;
         let project_name = stats.project_name.clone();
+        let project_path = stats.project_path.clone();
 
         summary.total_messages += stats.total_messages;
         summary.total_tokens += stats.total_tokens;
@@ -5615,9 +6188,9 @@ pub async fn get_global_stats_summary(
         }
         for (model, buckets) in stats.model_context_usage {
             let target = model_context_map.entry((provider, model)).or_default();
-            for (min_context_tokens, values) in buckets {
+            for (key, values) in buckets {
                 target
-                    .entry(min_context_tokens)
+                    .entry(key)
                     .and_modify(|entry| {
                         entry.token_count += values.token_count;
                         entry.input_tokens += values.input_tokens;
@@ -5641,13 +6214,22 @@ pub async fn get_global_stats_summary(
         provider_projects_map
             .entry(provider)
             .or_default()
-            .insert(project_name.clone());
+            .insert(project_path.clone());
 
         // Aggregate project stats
-        let project_entry = project_stats_map.entry(project_name).or_insert((0, 0, 0));
-        project_entry.0 += 1; // sessions
-        project_entry.1 += stats.total_messages; // messages
-        project_entry.2 += stats.total_tokens; // tokens
+        let project_entry = project_stats_map
+            .entry((provider, project_path.clone()))
+            .or_insert_with(|| ProjectRanking {
+                project_name,
+                project_path,
+                provider_id: stats_provider_id(provider).to_string(),
+                sessions: 0,
+                messages: 0,
+                tokens: 0,
+            });
+        project_entry.sessions += 1;
+        project_entry.messages += stats.total_messages;
+        project_entry.tokens += stats.total_tokens;
 
         // Track global first/last message
         if let Some(first) = stats.first_message {
@@ -5720,7 +6302,7 @@ pub async fn get_global_stats_summary(
                     .get(&(provider, model_key.clone()))
                     .map(|buckets| buckets.values().cloned().collect::<Vec<_>>())
                     .unwrap_or_default();
-                context_breakdown.sort_by_key(|bucket| bucket.min_context_tokens);
+                context_breakdown.sort_by(cmp_context_buckets);
                 let cost_usd = model_cost_map.get(&(provider, model_key.clone())).copied();
                 ModelStats {
                     provider_id: Some(stats_provider_id(provider).to_string()),
@@ -5743,17 +6325,7 @@ pub async fn get_global_stats_summary(
         .model_distribution
         .sort_by_key(|model| Reverse(model.token_count));
 
-    summary.top_projects = project_stats_map
-        .into_iter()
-        .map(
-            |(project_name, (sessions, messages, tokens))| ProjectRanking {
-                project_name,
-                sessions,
-                messages,
-                tokens,
-            },
-        )
-        .collect();
+    summary.top_projects = project_stats_map.into_values().collect();
     summary
         .top_projects
         .sort_by_key(|project| Reverse(project.tokens));
@@ -5778,7 +6350,7 @@ pub async fn get_global_stats_summary(
         summary.date_range.days_span = (last - first).num_days() as u32;
     }
 
-    Ok(summary)
+    summary
 }
 
 #[cfg(test)]
@@ -5831,12 +6403,15 @@ mod tests {
     ) -> ClaudeMessage {
         ClaudeMessage {
             uuid: "test-uuid".to_string(),
+            source_execution: None,
+            codex_evidence: None,
             parent_uuid: None,
             session_id: "session-123".to_string(),
             timestamp: "2025-06-26T10:00:00Z".to_string(),
             message_type: message_type.to_string(),
             content: None,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: Some(false),
@@ -5912,6 +6487,128 @@ mod tests {
         assert!(skills.is_empty());
     }
 
+    /// A subagent-run message of session `session_id`, marked as sidechain the
+    /// way `load_subagent_stats_messages` returns it.
+    fn make_subagent_message(
+        session_id: &str,
+        uuid: &str,
+        timestamp: &str,
+        input: u32,
+        output: u32,
+    ) -> ClaudeMessage {
+        let mut message = make_test_message(
+            Some("opencode"),
+            "assistant",
+            Some(TokenUsage {
+                input_tokens: Some(input),
+                output_tokens: Some(output),
+                ..Default::default()
+            }),
+        );
+        message.uuid = uuid.to_string();
+        message.session_id = session_id.to_string();
+        message.timestamp = timestamp.to_string();
+        message.is_sidechain = Some(true);
+        message
+    }
+
+    #[test]
+    /// #577: descendant sessions roll up into one aggregate, counting each run
+    /// once and summing tokens across every child.
+    fn test_subagent_stats_from_messages_aggregates_descendants() {
+        let messages = [
+            make_subagent_message("ses_child_a", "a1", "2025-06-26T10:00:00Z", 100, 50),
+            make_subagent_message("ses_child_a", "a2", "2025-06-26T10:01:00Z", 1, 1),
+            make_subagent_message("ses_child_b", "b1", "2025-06-26T10:02:00Z", 10, 5),
+        ];
+
+        let stats = subagent_stats_from_messages(
+            StatsProvider::OpenCode,
+            StatsMode::BillingTotal,
+            &messages,
+            None,
+            None,
+        )
+        .expect("aggregate should be produced");
+
+        assert_eq!(stats.session_count, 2);
+        assert_eq!(stats.message_count, 3);
+        assert_eq!(stats.total_input_tokens, 111);
+        assert_eq!(stats.total_output_tokens, 56);
+        assert_eq!(stats.total_tokens, 167);
+    }
+
+    #[test]
+    /// #577 review: under a date filter the run count covers only the runs
+    /// whose usage is inside the range, matching the filtered totals.
+    fn test_subagent_stats_session_count_follows_date_filter() {
+        let messages = [
+            make_subagent_message("ses_child_a", "a1", "2025-06-26T10:00:00Z", 100, 50),
+            make_subagent_message("ses_child_b", "b1", "2025-07-10T10:00:00Z", 10, 5),
+        ];
+        let start: DateTime<Utc> = "2025-06-01T00:00:00Z".parse().unwrap();
+        let end: DateTime<Utc> = "2025-06-30T23:59:59Z".parse().unwrap();
+
+        let stats = subagent_stats_from_messages(
+            StatsProvider::OpenCode,
+            StatsMode::BillingTotal,
+            &messages,
+            Some(&start),
+            Some(&end),
+        )
+        .expect("one run is inside the range");
+        assert_eq!(stats.session_count, 1);
+        assert_eq!(stats.message_count, 1);
+        assert_eq!(stats.total_tokens, 150);
+
+        let after: DateTime<Utc> = "2025-08-01T00:00:00Z".parse().unwrap();
+        assert!(subagent_stats_from_messages(
+            StatsProvider::OpenCode,
+            StatsMode::BillingTotal,
+            &messages,
+            Some(&after),
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    /// #577: subagent runs are sidechain usage, so `conversation_only` has no
+    /// subagent share.
+    fn test_subagent_stats_excluded_from_conversation_only() {
+        let messages = [make_subagent_message(
+            "ses_child_a",
+            "a1",
+            "2025-06-26T10:00:00Z",
+            100,
+            50,
+        )];
+        assert!(subagent_stats_from_messages(
+            StatsProvider::OpenCode,
+            StatsMode::ConversationOnly,
+            &messages,
+            None,
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    #[serial]
+    /// #577: only providers that store subagents as separate child sessions
+    /// load them here; Claude and Z Code fold theirs in elsewhere and must not
+    /// be counted twice.
+    fn test_load_subagent_stats_messages_is_opencode_core_only() {
+        let _home = crate::test_utils::SandboxHome::new();
+        assert!(
+            load_subagent_stats_messages(StatsProvider::Claude, "/tmp/session.jsonl").is_empty()
+        );
+        assert!(load_subagent_stats_messages(StatsProvider::Zcode, "zcode:///tmp#ses").is_empty());
+        assert!(
+            load_subagent_stats_messages(StatsProvider::OpenCode, "not-a-virtual-path").is_empty()
+        );
+    }
+
     #[test]
     /// Verify try from raw log entry user message.
     fn test_try_from_raw_log_entry_user_message() {
@@ -5955,6 +6652,7 @@ mod tests {
             compact_metadata: None,
             microcompact_metadata: None,
             content: None,
+            attachment: None,
             is_meta: None,
         };
 
@@ -6019,6 +6717,7 @@ mod tests {
             compact_metadata: None,
             microcompact_metadata: None,
             content: None,
+            attachment: None,
             is_meta: None,
         };
 
@@ -6073,6 +6772,7 @@ mod tests {
             compact_metadata: None,
             microcompact_metadata: None,
             content: None,
+            attachment: None,
             is_meta: None,
         };
 
@@ -6124,6 +6824,7 @@ mod tests {
             compact_metadata: None,
             microcompact_metadata: None,
             content: None,
+            attachment: None,
             is_meta: None,
         };
 
@@ -6175,6 +6876,7 @@ mod tests {
             compact_metadata: None,
             microcompact_metadata: None,
             content: None,
+            attachment: None,
             is_meta: None,
         };
 
@@ -6191,12 +6893,15 @@ mod tests {
     fn test_extract_token_usage_from_usage_field() {
         let msg = ClaudeMessage {
             uuid: "uuid".to_string(),
+            source_execution: None,
+            codex_evidence: None,
             parent_uuid: None,
             session_id: "session".to_string(),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             message_type: "assistant".to_string(),
             content: None,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: None,
@@ -6244,7 +6949,6 @@ mod tests {
     fn test_extract_token_usage_from_content() {
         let msg = ClaudeMessage {
             uuid: "uuid".to_string(),
-            parent_uuid: None,
             session_id: "session".to_string(),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             message_type: "assistant".to_string(),
@@ -6255,32 +6959,7 @@ mod tests {
                     "service_tier": "premium"
                 }
             })),
-            project_name: None,
-            tool_use: None,
-            tool_use_result: None,
-            is_sidechain: None,
-            usage: None,
-            role: None,
-            model: None,
-            stop_reason: None,
-            cost_usd: None,
-            duration_ms: None,
-            message_id: None,
-            snapshot: None,
-            is_snapshot_update: None,
-            data: None,
-            tool_use_id: None,
-            parent_tool_use_id: None,
-            operation: None,
-            subtype: None,
-            level: None,
-            hook_count: None,
-            hook_infos: None,
-            stop_reason_system: None,
-            prevented_continuation: None,
-            compact_metadata: None,
-            microcompact_metadata: None,
-            provider: None,
+            ..Default::default()
         };
 
         let usage = extract_token_usage(&msg);
@@ -6294,42 +6973,16 @@ mod tests {
     fn test_extract_token_usage_from_tool_use_result() {
         let msg = ClaudeMessage {
             uuid: "uuid".to_string(),
-            parent_uuid: None,
             session_id: "session".to_string(),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             message_type: "user".to_string(),
-            content: None,
-            project_name: None,
-            tool_use: None,
             tool_use_result: Some(json!({
                 "usage": {
                     "input_tokens": 150,
                     "output_tokens": 75
                 }
             })),
-            is_sidechain: None,
-            usage: None,
-            role: None,
-            model: None,
-            stop_reason: None,
-            cost_usd: None,
-            duration_ms: None,
-            message_id: None,
-            snapshot: None,
-            is_snapshot_update: None,
-            data: None,
-            tool_use_id: None,
-            parent_tool_use_id: None,
-            operation: None,
-            subtype: None,
-            level: None,
-            hook_count: None,
-            hook_infos: None,
-            stop_reason_system: None,
-            prevented_continuation: None,
-            compact_metadata: None,
-            microcompact_metadata: None,
-            provider: None,
+            ..Default::default()
         };
 
         let usage = extract_token_usage(&msg);
@@ -6342,39 +6995,13 @@ mod tests {
     fn test_extract_token_usage_from_total_tokens() {
         let msg = ClaudeMessage {
             uuid: "uuid".to_string(),
-            parent_uuid: None,
             session_id: "session".to_string(),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             message_type: "assistant".to_string(),
-            content: None,
-            project_name: None,
-            tool_use: None,
             tool_use_result: Some(json!({
                 "totalTokens": 500
             })),
-            is_sidechain: None,
-            usage: None,
-            role: None,
-            model: None,
-            stop_reason: None,
-            cost_usd: None,
-            duration_ms: None,
-            message_id: None,
-            snapshot: None,
-            is_snapshot_update: None,
-            data: None,
-            tool_use_id: None,
-            parent_tool_use_id: None,
-            operation: None,
-            subtype: None,
-            level: None,
-            hook_count: None,
-            hook_infos: None,
-            stop_reason_system: None,
-            prevented_continuation: None,
-            compact_metadata: None,
-            microcompact_metadata: None,
-            provider: None,
+            ..Default::default()
         };
 
         let usage = extract_token_usage(&msg);
@@ -6387,37 +7014,10 @@ mod tests {
     fn test_extract_token_usage_empty() {
         let msg = ClaudeMessage {
             uuid: "uuid".to_string(),
-            parent_uuid: None,
             session_id: "session".to_string(),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             message_type: "user".to_string(),
-            content: None,
-            project_name: None,
-            tool_use: None,
-            tool_use_result: None,
-            is_sidechain: None,
-            usage: None,
-            role: None,
-            model: None,
-            stop_reason: None,
-            cost_usd: None,
-            duration_ms: None,
-            message_id: None,
-            snapshot: None,
-            is_snapshot_update: None,
-            data: None,
-            tool_use_id: None,
-            parent_tool_use_id: None,
-            operation: None,
-            subtype: None,
-            level: None,
-            hook_count: None,
-            hook_infos: None,
-            stop_reason_system: None,
-            prevented_continuation: None,
-            compact_metadata: None,
-            microcompact_metadata: None,
-            provider: None,
+            ..Default::default()
         };
 
         let usage = extract_token_usage(&msg);
@@ -6582,7 +7182,7 @@ mod tests {
             .join("events.jsonl");
         fs::create_dir_all(events_path.parent().unwrap()).unwrap();
         fs::write(&events_path, "").unwrap();
-        let _env_guard = EnvVarGuard::set("COPILOT_CLI_HOME", tmp.path());
+        let _env_guard = EnvVarGuard::set("COPILOT_HOME", tmp.path());
 
         assert_eq!(
             detect_session_provider(&events_path.to_string_lossy()),
@@ -6615,7 +7215,9 @@ mod tests {
         let parsed = parse_active_stats_providers(Some(ids));
 
         assert_eq!(parsed, supported);
-        assert_eq!(supported.len(), 31);
+        assert!(parsed.contains(&StatsProvider::ClaudeAi));
+        assert!(parsed.contains(&StatsProvider::Qoder));
+        assert!(parsed.contains(&StatsProvider::CursorAcp));
     }
 
     #[test]
@@ -7146,7 +7748,12 @@ mod tests {
 
     #[test]
     fn test_should_include_stats_message_skips_synthetic_antigravity_prompt() {
-        let synthetic_prompt = make_test_message(Some("antigravity"), "user", None);
+        let mut synthetic_prompt = make_test_message(Some("antigravity"), "user", None);
+        assert!(should_include_stats_message(
+            &synthetic_prompt,
+            StatsMode::BillingTotal
+        ));
+        synthetic_prompt.subtype = Some(providers::antigravity::USAGE_PROMPT.into());
         assert!(!should_include_stats_message(
             &synthetic_prompt,
             StatsMode::BillingTotal
@@ -7260,6 +7867,60 @@ mod tests {
             2,
             "appended file must be re-parsed exactly once"
         );
+    }
+
+    /// A message sent while Claude Code was working (a `queued_command`
+    /// attachment, #815) counts as a user message, and global, project and
+    /// session statistics agree on the count; a queued task notification is
+    /// not counted.
+    #[tokio::test]
+    #[serial]
+    async fn test_stats_count_queued_prompts_as_user_messages_at_every_level() {
+        let home = crate::test_utils::SandboxHome::new();
+        let claude_dir = home.path().join(".claude");
+        let project_dir = claude_dir.join("projects").join("queued");
+        fs::create_dir_all(&project_dir).expect("failed to create project dir");
+        let lines = [
+            r#"{"uuid":"u1","sessionId":"s1","timestamp":"2025-01-01T10:00:00Z","type":"user","message":{"role":"user","content":"check A"},"isSidechain":false}"#,
+            r#"{"uuid":"a1","sessionId":"s1","timestamp":"2025-01-01T10:00:01Z","type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"checking"}],"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":10,"output_tokens":1}},"isSidechain":false}"#,
+            r#"{"uuid":"q1","sessionId":"s1","timestamp":"2025-01-01T10:00:02Z","type":"attachment","attachment":{"type":"queued_command","prompt":"also check B","commandMode":"prompt","origin":{"kind":"human"}},"isSidechain":false}"#,
+            r#"{"uuid":"q2","sessionId":"s1","timestamp":"2025-01-01T10:00:03Z","type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification/>","commandMode":"task-notification"},"isSidechain":false}"#,
+        ];
+        let session_path = project_dir.join("s1.jsonl");
+        fs::write(&session_path, lines.join("\n") + "\n").expect("failed to write session");
+        let mode = || Some("billing_total".to_string());
+
+        let global = get_global_stats_summary(
+            claude_dir.to_string_lossy().to_string(),
+            Some(vec!["claude".to_string()]),
+            mode(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("global summary");
+        let project = get_project_stats_summary(
+            project_dir.to_string_lossy().to_string(),
+            None,
+            None,
+            mode(),
+        )
+        .await
+        .expect("project summary");
+        let session = get_session_token_stats(
+            session_path.to_string_lossy().to_string(),
+            None,
+            None,
+            mode(),
+        )
+        .await
+        .expect("session stats");
+
+        let global_messages = usize::try_from(global.total_messages).unwrap();
+        assert_eq!(global_messages, 3);
+        assert_eq!(project.total_messages, global_messages);
+        assert_eq!(session.message_count, global_messages);
     }
 
     #[tokio::test]
@@ -8103,13 +8764,210 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
+    async fn codex_session_stats_match_for_plain_and_compressed_rollouts() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let temp = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", temp.path());
+        let body = concat!(
+            r#"{"timestamp":"2026-08-13T10:00:00Z","type":"session_meta","payload":{"id":"same","cwd":"/work/demo"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-08-13T10:00:01Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"response"}]}}"#,
+            "\n",
+            r#"{"timestamp":"2026-08-13T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"output_tokens":2}}}}"#,
+            "\n",
+        );
+        let unrelated = temp.path().join("sessions").join("rollout-unrelated.jsonl");
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        fs::write(&unrelated, body.replace("/work/demo", "/elsewhere")).unwrap();
+        providers::codex::FULL_READS.lock().unwrap().clear();
+        providers::codex::STREAMED_READS.lock().unwrap().clear();
+        for (dir, name, bytes) in [
+            ("sessions", "rollout-active.jsonl", body.as_bytes().to_vec()),
+            (
+                "archived_sessions",
+                "rollout-old.jsonl.zst",
+                zstd::encode_all(body.as_bytes(), 1).unwrap(),
+            ),
+        ] {
+            let path = temp.path().join(dir).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            let stats = get_session_token_stats(
+                path.to_string_lossy().into_owned(),
+                None,
+                None,
+                Some("billing_total".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stats.project_name, "demo");
+            assert_eq!(stats.message_count, 1);
+            assert_eq!(stats.total_tokens, 22);
+        }
+        for reads in [
+            &providers::codex::FULL_READS,
+            &providers::codex::STREAMED_READS,
+        ] {
+            assert!(reads
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|path| path.file_name() != unrelated.file_name()));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_global_summary_keeps_same_named_codex_projects_separate() {
+        let temp = TempDir::new().expect("temp dir");
+        let codex_home = temp.path().join("codex");
+        let sessions = codex_home.join("sessions/2026/08");
+        fs::create_dir_all(&sessions).unwrap();
+        let _home = EnvVarGuard::set("CCHV_TEST_HOME", temp.path());
+        let _codex = EnvVarGuard::set("CODEX_HOME", &codex_home);
+        for (id, cwd, day, input) in [
+            ("first", "/work/client-a/app", "13", 10),
+            ("second", "/work/client-b/app", "14", 20),
+        ] {
+            let timestamp = format!("2026-08-{day}T10:00:00Z");
+            let lines = [
+                json!({"type": "session_meta", "timestamp": timestamp,
+                    "payload": {"id": id, "cwd": cwd}}),
+                json!({"type": "response_item", "timestamp": timestamp, "payload": {
+                "type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "separate project"}
+                ]}}),
+                json!({"type": "event_msg", "timestamp": timestamp, "payload": {
+                "type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": input, "output_tokens": input / 10
+                }}}}),
+            ];
+            let content = lines
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(
+                sessions.join(format!("rollout-2026-08-{day}T10-00-00-{id}.jsonl")),
+                format!("{content}\n"),
+            )
+            .unwrap();
+        }
+        let claude = temp.path().join("claude");
+        // Same public label as a Codex row; provider identity also belongs in the key.
+        write_claude_session(&claude, "app [codex]", 30, 3);
+        for _ in 0..2 {
+            let summary = get_global_stats_summary(
+                claude.to_string_lossy().to_string(),
+                Some(vec!["claude".into(), "codex".into()]),
+                Some("billing_total".into()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(summary.total_projects, 3);
+            assert_eq!(summary.total_sessions, 3);
+            assert_eq!(
+                summary.total_tokens, 66,
+                "separating identities must preserve the token sum"
+            );
+            assert_eq!(summary.top_projects.len(), 3);
+            let codex = summary
+                .provider_distribution
+                .iter()
+                .find(|p| p.provider_id == "codex")
+                .unwrap();
+            assert_eq!((codex.projects, codex.sessions, codex.tokens), (2, 2, 33));
+            let rows: HashMap<_, _> = summary
+                .top_projects
+                .iter()
+                .map(|p| ((p.provider_id.as_str(), p.project_path.as_str()), p.tokens))
+                .collect();
+            assert_eq!(
+                rows.get(&("codex", "codex:///work/client-a/app")),
+                Some(&11)
+            );
+            assert_eq!(
+                rows.get(&("codex", "codex:///work/client-b/app")),
+                Some(&22)
+            );
+            assert!(summary
+                .top_projects
+                .iter()
+                .all(|p| p.project_name == "app [codex]"));
+        }
+        let filtered = get_global_stats_summary(
+            claude.to_string_lossy().to_string(),
+            Some(vec!["claude".into(), "codex".into()]),
+            Some("billing_total".into()),
+            Some("2026-08-13T00:00:00Z".into()),
+            Some("2026-08-13T23:59:59.999Z".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                filtered.total_projects,
+                filtered.total_sessions,
+                filtered.total_tokens
+            ),
+            (1, 1, 11)
+        );
+        assert_eq!(
+            filtered.top_projects[0].project_path,
+            "codex:///work/client-a/app"
+        );
+        assert_eq!(filtered.provider_distribution[0].projects, 1);
+    }
+
+    #[tokio::test]
+    async fn test_global_summary_nested_claude_sessions_keep_the_scanned_project() {
+        let temp = TempDir::new().unwrap();
+        write_claude_session(temp.path(), "app", 10, 1);
+        write_claude_session(temp.path(), "app/session/subagents", 20, 2);
+        let expected_path = temp
+            .path()
+            .join("projects")
+            .join("app")
+            .to_string_lossy()
+            .to_string();
+        for _ in 0..2 {
+            let summary = get_global_stats_summary(
+                temp.path().to_string_lossy().to_string(),
+                Some(vec!["claude".into()]),
+                Some("billing_total".into()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (
+                    summary.total_projects,
+                    summary.total_sessions,
+                    summary.total_tokens
+                ),
+                (1, 2, 33)
+            );
+            assert_eq!(summary.top_projects[0].project_path, expected_path);
+            assert_eq!(summary.top_projects[0].project_name, "app");
+        }
+    }
+
+    #[tokio::test]
     /// Global summary must aggregate custom Claude directories, not just the default
     /// root (#362) — and must NOT when no custom paths are supplied.
     async fn test_global_summary_includes_custom_claude_paths() {
         let default_dir = TempDir::new().expect("default tempdir");
         let custom_dir = TempDir::new().expect("custom tempdir");
-        write_claude_session(default_dir.path(), "proj-default", 10, 1);
-        write_claude_session(custom_dir.path(), "proj-custom", 20, 2);
+        // The same encoded folder can exist under two configured Claude roots.
+        write_claude_session(default_dir.path(), "same-project", 10, 1);
+        write_claude_session(custom_dir.path(), "same-project", 20, 2);
 
         let customs = Some(vec![
             crate::commands::multi_provider::CustomClaudePathParam {
@@ -8131,6 +8989,10 @@ mod tests {
         assert_eq!(with_custom.total_projects, 2);
         assert_eq!(with_custom.total_sessions, 2);
         assert_eq!(with_custom.total_tokens, 11 + 22);
+        assert_eq!(with_custom.top_projects.len(), 2);
+        assert_eq!(with_custom.provider_distribution[0].projects, 2);
+        assert_eq!(with_custom.top_projects[0].tokens, 22);
+        assert_eq!(with_custom.top_projects[1].tokens, 11);
 
         // Control: without custom paths, only the default root is aggregated.
         let default_only = get_global_stats_summary(
@@ -8252,22 +9114,674 @@ mod tests {
         }
     }
 
+    /// Antigravity desktop sessions count under their workspace project
+    /// (`antigravity://<workspace>`, the project list's key), so two
+    /// workspaces sharing a folder name are two projects and two ranking rows
+    /// instead of one store-root row (#672).
+    #[tokio::test]
+    #[serial]
+    async fn test_global_summary_keeps_same_named_antigravity_workspaces_apart() {
+        let sandbox = crate::test_utils::SandboxHome::new();
+        let antigravity_root = sandbox.path().join(".gemini").join("antigravity");
+        let rpc_cache = antigravity_root
+            .join(".token-monitor")
+            .join("rpc-cache")
+            .join("v1");
+        fs::create_dir_all(&rpc_cache).expect("create rpc-cache");
+        let conn = rusqlite::Connection::open(antigravity_root.join("conversation_summaries.db"))
+            .expect("open summaries db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT,
+                step_count INTEGER, last_modified_time TEXT,
+                last_user_input_time TEXT, workspace_uris TEXT
+            );",
+        )
+        .expect("create summaries table");
+        for (session_id, workspace, tokens) in [
+            ("session-a", "/client-a/app", 100u64),
+            ("session-b", "/client-b/app", 200),
+        ] {
+            let session_dir = rpc_cache.join(session_id);
+            fs::create_dir_all(&session_dir).expect("create rpc-cache session");
+            let usage_record = json!({
+                "recordType": "usage",
+                "sessionId": session_id,
+                "sequence": 0,
+                "model": "claude-sonnet-4-6",
+                "inputTokens": tokens,
+                "outputTokens": 0,
+                "totalTokens": tokens,
+                "raw": {
+                    "chatModel": {
+                        "chatStartMetadata": { "createdAt": "2026-05-14T10:00:00Z" }
+                    }
+                }
+            });
+            fs::write(session_dir.join("usage.jsonl"), format!("{usage_record}\n"))
+                .expect("write usage");
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', '', 1, ?2, ?2, ?3)",
+                rusqlite::params![
+                    session_id,
+                    "2026-05-14T10:00:00Z",
+                    format!("[\"file://{workspace}\"]")
+                ],
+            )
+            .expect("insert summary");
+        }
+        drop(conn);
+
+        let summary = get_global_stats_summary(
+            sandbox.path().to_string_lossy().to_string(),
+            Some(vec!["antigravity".to_string()]),
+            Some("billing_total".to_string()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("global summary");
+
+        assert_eq!(summary.total_projects, 2);
+        assert_eq!(summary.total_tokens, 300);
+        let mut rows: Vec<(&str, &str, u64)> = summary
+            .top_projects
+            .iter()
+            .map(|row| {
+                (
+                    row.project_name.as_str(),
+                    row.project_path.as_str(),
+                    row.tokens,
+                )
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            [
+                ("app [antigravity]", "antigravity:///client-a/app", 100),
+                ("app [antigravity]", "antigravity:///client-b/app", 200),
+            ]
+        );
+        let antigravity = summary
+            .provider_distribution
+            .iter()
+            .find(|provider| provider.provider_id == "antigravity")
+            .expect("antigravity provider row");
+        assert_eq!(antigravity.projects, 2);
+    }
+
+    #[test]
+    #[serial]
+    fn global_provider_stats_pair_modes_and_recheck_file_and_range() {
+        let home = crate::test_utils::SandboxHome::new();
+        let root = home.path().join(".pi/agent/sessions/--work-bench--");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("2026-02-02T01-00-00-000Z_00112233-4455-4000-8000-000000000001.jsonl");
+        let body = |tokens: u32| {
+            let rows = [
+                json!({
+                    "type":"session", "version":3, "id":"s",
+                    "timestamp":"2026-02-02T01:00:00Z", "cwd":"/work/bench"
+                }),
+                json!({
+                    "type":"message", "id":"first", "timestamp":"2026-02-02T02:00:00Z",
+                    "message":{"role":"user","content":"First"}
+                }),
+                json!({
+                    "type":"model_usage", "id":"model", "timestamp":"2026-02-03T03:00:00Z",
+                    "usage":{"input":tokens,"output":20}, "model":"gpt-5"
+                }),
+            ];
+            rows.map(|row| row.to_string()).join("\n")
+        };
+        fs::write(&file, body(100)).unwrap();
+        let reads = || {
+            PROVIDER_STATS_READS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| Path::new(path) == file)
+                .count()
+        };
+        let before = reads();
+        let scan = |mode, start: Option<&DateTime<Utc>>| {
+            let (mut rows, _) =
+                collect_provider_global_file_stats(StatsProvider::Pi, mode, start, None);
+            assert_eq!(rows.len(), 1);
+            let row = rows.pop().unwrap();
+            (row.total_messages, row.total_tokens)
+        };
+        let bill = StatsMode::BillingTotal;
+        let chat = StatsMode::ConversationOnly;
+        let (first, second) = std::thread::scope(|s| {
+            let one = s.spawn(|| scan(bill, None));
+            let two = scan(chat, None);
+            (one.join().unwrap(), two)
+        });
+        assert_eq!(first, (2, 120));
+        assert_eq!(second, (1, 0));
+        assert_eq!(scan(chat, None), second);
+        let changed = file.with_extension("tmp");
+        fs::write(&changed, body(200)).unwrap();
+        fs::rename(&changed, &file).unwrap();
+        assert_eq!(scan(bill, None), (2, 220));
+        let start = "2026-02-03T00:00:00Z".parse().unwrap();
+        assert_eq!(scan(bill, Some(&start)), (1, 220));
+        assert_eq!(scan(chat, Some(&start)), (0, 0));
+        assert_eq!(reads() - before, 3);
+        fs::remove_file(&file).unwrap();
+        let (no_files, _) = collect_provider_global_file_stats(StatsProvider::Pi, bill, None, None);
+        assert!(no_files.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn global_provider_stats_follow_sqlite_wal_and_new_children() {
+        use providers::kilo::test_support::{
+            create_test_db, seed, seed_assistant_usage, seed_subagent_run,
+        };
+        let home = crate::test_utils::SandboxHome::new();
+        let db = home.path().join("kilo.db");
+        let _kilo = EnvVarGuard::set("KILO_DB", &db);
+        let conn = create_test_db(home.path());
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        seed(&conn);
+
+        let totals = |mode| {
+            let (mut rows, _) =
+                collect_provider_global_file_stats(StatsProvider::Kilo, mode, None, None);
+            assert_eq!(rows.len(), 1);
+            rows.pop().unwrap().total_tokens
+        };
+        let bill = StatsMode::BillingTotal;
+        let chat = StatsMode::ConversationOnly;
+        let db_size = fs::metadata(&db).unwrap().len();
+        assert_eq!(totals(bill), 0);
+        assert_eq!(totals(chat), 0);
+        seed_assistant_usage(&conn, 100, 50);
+        assert_eq!(totals(bill), 150);
+        assert_eq!(totals(chat), 150);
+        seed_subagent_run(&conn, "child", "ses_001", 7, 3);
+        assert_eq!(totals(bill), 160);
+        assert_eq!(totals(chat), 150);
+        seed_subagent_run(&conn, "grandchild", "child", 20, 10);
+        assert_eq!(totals(chat), 150);
+        assert_eq!(totals(bill), 190);
+        assert_eq!(fs::metadata(&db).unwrap().len(), db_size);
+        assert!(home.path().join("kilo.db-wal").is_file());
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        assert_eq!(totals(bill), 190);
+    }
+
+    #[test]
+    #[serial]
+    fn global_provider_stats_recheck_qoder_subagents_even_if_the_parent_did_not_change() {
+        let home = crate::test_utils::SandboxHome::new();
+        let _cli = EnvVarGuard::set("QODER_CONFIG_DIR", home.path());
+        let _cn = EnvVarGuard::set("QODERCN_CONFIG_DIR", &home.path().join("cn"));
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &home.path().join("config"));
+        let project = home.path().join("projects/-Users-dev-work-qoder-demo");
+        fs::create_dir_all(&project).unwrap();
+        let id = "5a4669b0-9c94-4e9a-a6fb-c1967797bb56";
+        fs::write(
+            project.join(format!("{id}.jsonl")),
+            include_str!("../../tests/fixtures/qoder/cli-session-1.1.84.jsonl"),
+        )
+        .unwrap();
+        let sessions =
+            load_stats_sessions(StatsProvider::Qoder, "qoder:///Users/dev/work/qoder-demo")
+                .unwrap();
+        assert_eq!(sessions.len(), 1);
+        let totals = |mode, name: &str| {
+            let stats = provider_cache::session_stats(
+                StatsProvider::Qoder,
+                mode,
+                (None, None),
+                name,
+                "qoder:///work",
+                &sessions[0],
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.project_name, name);
+            stats.total_tokens
+        };
+        let bill = StatsMode::BillingTotal;
+        let chat = StatsMode::ConversationOnly;
+        let base = totals(bill, "First");
+        assert_eq!(totals(bill, "Renamed"), base);
+        let conversation = totals(chat, "Renamed");
+        let dir = project.join(id).join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("agent-a1b2c3.jsonl");
+        let write_child = |input| {
+            let message = json!({
+                "type": "assistant", "uuid": "sub-a1", "timestamp": "2026-11-07T08:56:30.000Z",
+                "agentId": "a1b2c3", "sessionId": id, "isSidechain": true,
+                "message": {
+                    "id":"msg-sub-a1", "type":"message", "role":"assistant", "model":"gfmodel",
+                    "content":[{"type":"text", "text":"answer"}],
+                    "usage":{"input_tokens":input,"output_tokens":20}
+                }
+            });
+            fs::write(&child, message.to_string()).unwrap();
+        };
+        write_child(100);
+        assert_eq!(totals(bill, "Renamed"), base + 120);
+        assert_eq!(totals(chat, "Renamed"), conversation);
+        write_child(200);
+        assert_eq!(totals(bill, "Renamed"), base + 220);
+        fs::remove_file(&child).unwrap();
+        assert_eq!(totals(bill, "Renamed"), base);
+    }
+
+    fn rollout_stats_reads(filename: &str) -> usize {
+        providers::codex::FULL_READS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with(Path::new(filename)))
+            .count()
+    }
+
+    fn rollout_stats_body(cwd: &str, tokens: u32) -> String {
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":"a","cwd":cwd}}),
+            json!({"type":"session_meta","payload":{"id":"fork","cwd":"/other"}}),
+            json!({"type":"turn_context","payload":{"cwd":"/other","model":"gpt-5"}}),
+            json!({"timestamp":"2026-02-02T00:00:02Z","type":"response_item","payload":{
+                "id":"item-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"sample"}]}}),
+            json!({"timestamp":"2026-02-02T00:00:02Z","type":"event_msg","payload":{
+                "type":"token_count","info":{"total_token_usage":{"input_tokens":tokens,"output_tokens":10}}}}),
+            json!({"timestamp":"2026-02-03T00:00:02Z","type":"compacted","payload":{}}),
+        ];
+        rows.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    #[serial]
+    fn global_rollout_stats_share_the_decode_but_keep_modes_and_date_ranges_separate() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let dir = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", dir.path());
+        let _interpreter = EnvVarGuard::set("INTERPRETER_HOME", dir.path());
+        let folder = dir.path().join("archived_sessions");
+        fs::create_dir(&folder).unwrap();
+        let name = "rollout-both-stat-modes.jsonl.zst";
+        let bytes = zstd::encode_all(rollout_stats_body("/primary", 120).as_bytes(), 1).unwrap();
+        fs::write(folder.join(name), bytes).unwrap();
+        let before = rollout_stats_reads(name);
+        let prefix_reads = || {
+            providers::codex::STREAMED_READS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.ends_with(Path::new(name)))
+                .count()
+        };
+        let prior_prefix_reads = prefix_reads();
+        for provider in [StatsProvider::Codex, StatsProvider::OpenInterpreter] {
+            let tag = stats_provider_id(provider);
+            let stats = |mode, start: Option<&DateTime<Utc>>| {
+                let (mut rows, projects) =
+                    collect_provider_global_file_stats(provider, mode, start, None);
+                assert_eq!(projects, HashSet::from([format!("{tag}:{tag}:///primary")]));
+                assert_eq!(rows.len(), 1);
+                let row = rows.pop().unwrap();
+                assert_eq!(row.provider, provider);
+                assert_eq!(row.project_name, format!("primary [{tag}]"));
+                assert_eq!(row.project_path, format!("{tag}:///primary"));
+                (row.total_messages, row.total_tokens)
+            };
+            let (billing, convo) = std::thread::scope(|s| {
+                let bill = s.spawn(|| stats(StatsMode::BillingTotal, None));
+                let other = stats(StatsMode::ConversationOnly, None);
+                (bill.join().unwrap(), other)
+            });
+            assert_eq!(billing, (2, 130));
+            assert_eq!(convo, (1, 130));
+            assert_eq!(stats(StatsMode::BillingTotal, None), billing);
+            let cutoff = "2026-02-03T00:00:00Z".parse().unwrap();
+            assert_eq!(stats(StatsMode::ConversationOnly, Some(&cutoff)), (0, 0));
+            assert_eq!(stats(StatsMode::BillingTotal, Some(&cutoff)), (1, 0));
+        }
+        // One decode per provider and exact date range, even for concurrent modes.
+        assert_eq!(rollout_stats_reads(name) - before, 4);
+        assert_eq!(
+            prefix_reads() - prior_prefix_reads,
+            0,
+            "do not reopen the snapshot for its owner"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn global_rollout_stats_revalidate_each_file_and_honor_plain_shadowing() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let dir = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", dir.path());
+        let folder = dir.path().join("sessions");
+        fs::create_dir(&folder).unwrap();
+        let name = "rollout-stats-edits.jsonl";
+        let other = "rollout-stats-unchanged.jsonl";
+        let file = folder.join(name);
+        fs::write(&file, rollout_stats_body("/a", 100)).unwrap();
+        fs::write(folder.join(other), rollout_stats_body("/b", 200)).unwrap();
+        let compressed = folder.join("rollout-stats-edits.jsonl.zst");
+        fs::write(
+            &compressed,
+            zstd::encode_all(rollout_stats_body("/c", 300).as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        let rows = || {
+            let (stats, _) = collect_provider_global_file_stats(
+                StatsProvider::Codex,
+                StatsMode::BillingTotal,
+                None,
+                None,
+            );
+            let mut pairs: Vec<_> = stats
+                .into_iter()
+                .map(|s| (s.project_path, s.total_tokens))
+                .collect();
+            pairs.sort();
+            pairs
+        };
+        let pair = |p: &str, n| (format!("codex:///{p}"), n);
+        let before = rollout_stats_reads(other);
+        assert_eq!(rows(), vec![pair("a", 110), pair("b", 210)]);
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, rollout_stats_body("/d", 400)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(rows(), vec![pair("b", 210), pair("d", 410)]);
+        let replacement = folder.join("replacement");
+        fs::write(&replacement, rollout_stats_body("/e", 500)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::rename(replacement, &file).unwrap();
+        assert_eq!(rows(), vec![pair("b", 210), pair("e", 510)]);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(rows(), vec![pair("b", 210), pair("c", 310)]);
+        fs::write(&compressed, "bad zstd").unwrap();
+        assert_eq!(rows(), vec![pair("b", 210)]);
+        fs::write(
+            &compressed,
+            zstd::encode_all(rollout_stats_body("/f", 600).as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows(), vec![pair("b", 210), pair("f", 610)]);
+        assert_eq!(rollout_stats_reads(other) - before, 1);
+    }
+
+    #[test]
+    #[serial]
+    fn global_rollout_stats_follow_the_sidebar_for_forks_and_missing_headers() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let dir = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", dir.path());
+        let root = dir.path().join("sessions");
+        fs::create_dir(&root).unwrap();
+        let turn = |cwd: &str| json!({"type":"turn_context","payload":{"cwd":cwd}});
+        let meta = |cwd: &str| json!({"type":"session_meta","payload":{"cwd":cwd}});
+        let missing = json!({"type":"session_meta","payload":{"id":"missing"}});
+        let mut expected = Vec::new();
+        for (i, records) in [
+            vec![turn("/a"), turn("/b")],
+            vec![],
+            vec![meta("/a"), meta("/b"), turn("/c")],
+            vec![missing.clone(), turn("/c")],
+            vec![missing.clone(), meta("/d"), meta("/e"), turn("/d")],
+            vec![missing.clone(), meta("/e")],
+            // The prefix lookup would use /b, but read_session_info would
+            // choose /a. This damaged fork must not move into either project.
+            vec![missing, meta("/b"), turn("/a")],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = root.join(format!("rollout-ownership-{i}.jsonl"));
+            let mut text = String::new();
+            for value in records {
+                text.push_str(&value.to_string());
+                text.push('\n');
+            }
+            text.push_str(r#"{"timestamp":"2026-02-02T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#);
+            fs::write(file, text).unwrap();
+        }
+        for project in providers::codex::scan_projects().unwrap() {
+            for _ in providers::codex::load_sessions(&project.path, false).unwrap() {
+                expected.push(project.path.clone());
+            }
+        }
+        expected.sort();
+        assert_eq!(
+            expected,
+            [
+                "codex:///a",
+                "codex:///b",
+                "codex:///c",
+                "codex:///d",
+                "codex://unknown"
+            ]
+        );
+        let (stats, _) = collect_provider_global_file_stats(
+            StatsProvider::Codex,
+            StatsMode::BillingTotal,
+            None,
+            None,
+        );
+        let mut actual: Vec<_> = stats.into_iter().map(|s| s.project_path).collect();
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn global_rollout_stats_skip_linked_children_after_warming_the_cache() {
+        use std::os::unix::fs::symlink;
+
+        let _home = crate::test_utils::SandboxHome::new();
+        let dir = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", dir.path());
+        let _oi = EnvVarGuard::set("INTERPRETER_HOME", dir.path());
+        let base = dir.path().join("sessions");
+        let folder = base.join("2026");
+        let outside = dir.path().join("unrelated");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let name = "rollout-replaced-by-link.jsonl";
+        fs::write(folder.join(name), rollout_stats_body("/local", 100)).unwrap();
+        fs::write(outside.join(name), rollout_stats_body("/wrong", 400)).unwrap();
+        let count = |provider| {
+            collect_provider_global_file_stats(provider, StatsMode::BillingTotal, None, None)
+                .0
+                .into_iter()
+                .map(|s| s.total_tokens)
+                .sum::<u64>()
+        };
+        for provider in [StatsProvider::Codex, StatsProvider::OpenInterpreter] {
+            assert_eq!(count(provider), 110);
+        }
+        fs::remove_file(folder.join(name)).unwrap();
+        symlink(outside.join(name), folder.join(name)).unwrap();
+        for provider in [StatsProvider::Codex, StatsProvider::OpenInterpreter] {
+            assert_eq!(count(provider), 0);
+        }
+        fs::remove_file(folder.join(name)).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        symlink(&outside, &folder).unwrap();
+        for provider in [StatsProvider::Codex, StatsProvider::OpenInterpreter] {
+            assert_eq!(count(provider), 0);
+        }
+    }
+
+    #[test]
+    fn global_rollout_stats_match_full_messages_without_keeping_transcripts() {
+        let dir = TempDir::new().unwrap();
+        let text = "log line ".repeat(32_768);
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":"thread","cwd":"/test"}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-5","cwd":"/test"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"instructions"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text},{"type":"input_image","image_url":text}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"Skill","call_id":"use","arguments":{"skill":"review"}}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"use","output":text}}),
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20}}}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"Agent","call_id":"use","input":{"subagent_type":"worker"}}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"use","output":text}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"orphan","output":text}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"command","arguments":{"cmd":text}}}),
+            json!({"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":text}]}}),
+            json!({"type":"compacted","payload":{}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}}),
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"output_tokens":60}}}}),
+        ];
+        let path = dir.path().join("rollout-projection.jsonl.zst");
+        let mut encoder = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        for (i, mut row) in rows.into_iter().enumerate() {
+            row["timestamp"] = json!(format!("2026-02-02T00:00:{i:02}Z"));
+            writeln!(encoder, "{row}").unwrap();
+        }
+        fs::write(&path, encoder.finish().unwrap()).unwrap();
+        let full = providers::codex::parse_rollout_file(&path).unwrap();
+        let source = session_files::HistorySnapshot::open(path, false).unwrap();
+        let (cwd, compact) = providers::codex::parse_rollout_stats(&source).unwrap();
+        assert_eq!(cwd.as_deref(), Some("/test"));
+        assert_eq!(compact.len(), full.len());
+        for (row, expected) in compact.iter().zip(&full) {
+            assert_eq!(row.uuid, expected.uuid);
+            assert_eq!(row.message_type, expected.message_type);
+            assert_eq!(row.timestamp, expected.timestamp);
+            assert_eq!(row.model, expected.model);
+            assert_eq!(row.session_id, expected.session_id);
+        }
+        for mode in [StatsMode::BillingTotal, StatsMode::ConversationOnly] {
+            let totals = |messages: &[ClaudeMessage]| {
+                build_global_session_file_stats_from_messages(
+                    StatsProvider::Codex,
+                    "test".into(),
+                    "codex:///test".into(),
+                    messages,
+                    mode,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let expected = totals(&full);
+            let actual = totals(&compact);
+            assert!(expected.total_tokens > 0 && !expected.tool_usage.is_empty());
+            assert!(expected.skill_usage.contains_key("review"));
+            assert!(expected.subagent_usage.contains_key("worker"));
+            assert_eq!(actual.total_messages, expected.total_messages);
+            assert_eq!(actual.total_tokens, expected.total_tokens);
+            assert_eq!(
+                json!(actual.token_distribution),
+                json!(expected.token_distribution)
+            );
+            assert_eq!(json!(actual.daily_stats), json!(expected.daily_stats));
+            assert_eq!(actual.activity_data, expected.activity_data);
+            assert_eq!(actual.model_usage, expected.model_usage);
+            assert_eq!(actual.tool_usage, expected.tool_usage);
+            assert_eq!(actual.skill_usage, expected.skill_usage);
+            assert_eq!(actual.subagent_usage, expected.subagent_usage);
+            assert_eq!(
+                actual.session_duration_minutes,
+                expected.session_duration_minutes
+            );
+        }
+        assert!(serde_json::to_vec(&full).unwrap().len() > 1_000_000);
+        assert!(serde_json::to_vec(&compact).unwrap().len() < 32_768);
+    }
+
+    /// Global stats used to rescan and reopen every Codex rollout once per
+    /// Codex project. The two stats modes share one decode per rollout.
+    #[test]
+    #[serial]
+    fn test_global_codex_stats_do_not_reread_rollouts_per_project() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let sessions_dir = temp_dir.path().join("sessions/2026/07/09");
+        fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+        let names: Vec<String> = (0..4)
+            .map(|index| {
+                let meta = format!(
+                    r#"{{"timestamp":"2026-07-09T10:00:00Z","type":"session_meta","payload":{{"id":"sess-{index}","cwd":"/tmp/proj-{index}"}}}}"#
+                );
+                let message = r#"{"timestamp":"2026-07-09T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+                let name = format!(
+                    "rollout-2026-07-09T10-00-00-019cf000-000{index}-7000-8000-f986e7b4c56a.jsonl.zst"
+                );
+                let body = format!("{meta}\n{message}\n");
+                let bytes = zstd::encode_all(body.as_bytes(), 3).expect("zstd encode");
+                fs::write(sessions_dir.join(&name), bytes).expect("write rollout");
+                name
+            })
+            .collect();
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", temp_dir.path());
+        providers::codex::FULL_READS.lock().unwrap().clear();
+        providers::codex::STREAMED_READS.lock().unwrap().clear();
+
+        let (stats, project_keys) = collect_provider_global_file_stats(
+            StatsProvider::Codex,
+            StatsMode::BillingTotal,
+            None,
+            None,
+        );
+
+        assert_eq!(project_keys.len(), 4);
+        assert_eq!(stats.len(), 4);
+        assert_eq!(stats.iter().map(|s| s.total_messages).sum::<u32>(), 4);
+        let full = providers::codex::FULL_READS.lock().unwrap();
+        let streamed = providers::codex::STREAMED_READS.lock().unwrap();
+        for name in &names {
+            let count = |reads: &[std::path::PathBuf]| {
+                reads
+                    .iter()
+                    .filter(|path| path.ends_with(Path::new(name)))
+                    .count()
+            };
+            assert_eq!(count(&full), 1, "whole reads of {name}");
+            // At most one prefix lookup for agreement with the sidebar.
+            let streams = count(&streamed);
+            assert!(streams <= 1, "{streams} streaming reads of {name}");
+        }
+    }
+
     /// Kilo Code is wired into per-project/session stats but was missing from
     /// `get_global_stats_summary`'s per-provider collection, so a Kilo-only
-    /// store produced an empty global summary (PR #580 review). `KILO_HOME`
+    /// store produced an empty global summary (PR #580 review). `KILO_DB`
     /// points the provider at a fixture `kilo.db`.
     #[tokio::test]
     #[serial]
     async fn test_global_summary_includes_kilo_store() {
         let temp_dir = TempDir::new().expect("failed to create temp dir");
         let kilo_home = temp_dir.path().join("kilo");
-        fs::create_dir_all(&kilo_home).expect("create KILO_HOME");
+        fs::create_dir_all(&kilo_home).expect("create the Kilo store");
         {
             let conn = providers::kilo::test_support::create_test_db(&kilo_home);
             providers::kilo::test_support::seed(&conn);
             providers::kilo::test_support::seed_assistant_usage(&conn, 100, 50);
         }
-        let _kilo_home = EnvVarGuard::set("KILO_HOME", &kilo_home);
+        let _kilo_db = EnvVarGuard::set("KILO_DB", &kilo_home.join("kilo.db"));
 
         // claude_path is required but the Claude projects subtree is empty —
         // only the Kilo branch of the global summary is exercised.
@@ -8294,6 +9808,65 @@ mod tests {
             "provider_distribution must list kilo: {:?}",
             summary.provider_distribution
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    /// #577: a Kilo session's billing total includes its subagent child
+    /// sessions, broken back out in `subagent_stats`; `conversation_only`
+    /// counts the session alone.
+    async fn test_session_token_stats_rolls_up_kilo_subagent_sessions() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let kilo_home = temp_dir.path().join("kilo");
+        fs::create_dir_all(&kilo_home).expect("create the Kilo store");
+        {
+            let conn = providers::kilo::test_support::create_test_db(&kilo_home);
+            providers::kilo::test_support::seed(&conn);
+            providers::kilo::test_support::seed_assistant_usage(&conn, 100, 50);
+            conn.execute(
+                "INSERT INTO session (id, project_id, title, time_created, time_updated, parent_id)
+                 VALUES ('ses_child', 'proj1', 'Subagent run', 1700000200000, 1700000200000,
+                         'ses_001')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data)
+                 VALUES ('msg_child', 'ses_child', 1700000210000, 1700000210000,
+                         '{\"role\":\"assistant\",\"modelID\":\"kilo-test-model\",\
+                          \"time\":{\"created\":1700000210000},\
+                          \"tokens\":{\"input\":7,\"output\":3}}')",
+                [],
+            )
+            .unwrap();
+        }
+        let _kilo_db = EnvVarGuard::set("KILO_DB", &kilo_home.join("kilo.db"));
+        let session_path = "kilo://proj1/ses_001".to_string();
+
+        let billing = get_session_token_stats(
+            session_path.clone(),
+            None,
+            None,
+            Some("billing_total".to_string()),
+        )
+        .await
+        .expect("billing stats");
+        assert_eq!(billing.total_tokens, 160);
+        let subagents = billing.subagent_stats.expect("subagent share");
+        assert_eq!(subagents.session_count, 1);
+        assert_eq!(subagents.total_tokens, 10);
+
+        let conversation = get_session_token_stats(
+            session_path,
+            None,
+            None,
+            Some("conversation_only".to_string()),
+        )
+        .await
+        .expect("conversation stats");
+        assert_eq!(conversation.total_tokens, 150);
+        assert!(conversation.subagent_stats.is_none());
     }
 
     /// Write a temporary `ForgeCode` database used by stats tests.
@@ -8525,6 +10098,7 @@ mod tests {
             compact_metadata: None,
             microcompact_metadata: None,
             content: None,
+            attachment: None,
             is_meta: None,
         };
         ClaudeMessage::try_from(raw).expect("test message construction")
@@ -8566,6 +10140,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Claude,
             "test-project".to_string(),
+            "/fixture/project".to_string(),
             &messages,
             StatsMode::BillingTotal,
             None,
@@ -8583,14 +10158,65 @@ mod tests {
         assert_eq!(stats.token_distribution.cache_read, 14732);
         assert_eq!(stats.total_tokens, 6 + 222 + 28644 + 14732);
 
-        // model.msg_count counts rows; model token totals are deduped.
+        // model.msg_count counts rows; model token totals are deduped. The
+        // key carries the service tier, as the cached composition's does.
         let model_entry = stats
             .model_usage
-            .get("claude-opus-4-7")
+            .get(&model_usage_key("claude-opus-4-7", Some("standard")))
             .expect("model entry");
         assert_eq!(model_entry.0, 2, "msg_count counts rows");
         assert_eq!(model_entry.2, 6, "model input tokens deduped");
         assert_eq!(model_entry.3, 222, "model output tokens deduped");
+    }
+
+    #[test]
+    fn test_global_stats_from_messages_bucket_rows_by_rate_period() {
+        // `gemini-2.5-pro`: periods until 2026-11-30 and 2026-12-31.
+        let messages: Vec<ClaudeMessage> = [
+            ("g1", "2026-11-30T23:59:59Z"),
+            ("g2", "2026-12-01T00:00:00Z"),
+            ("g3", "2027-01-01T00:00:00Z"),
+        ]
+        .into_iter()
+        .map(|(uuid, timestamp)| {
+            let mut message = make_assistant_message(
+                uuid,
+                "sess-1",
+                Some(&format!("msg_{uuid}")),
+                timestamp,
+                sample_usage(),
+            );
+            message.model = Some("gemini-2.5-pro".to_string());
+            message
+        })
+        .collect();
+
+        let stats = build_global_session_file_stats_from_messages(
+            StatsProvider::Claude,
+            "test-project".to_string(),
+            "/fixture/project".to_string(),
+            &messages,
+            StatsMode::BillingTotal,
+            None,
+            None,
+        )
+        .expect("stats");
+
+        let mut periods: Vec<(Option<String>, u64)> = stats
+            .model_context_usage
+            .values()
+            .flat_map(HashMap::values)
+            .map(|bucket| (bucket.rates_until.clone(), bucket.input_tokens))
+            .collect();
+        periods.sort();
+        assert_eq!(
+            periods,
+            [
+                (None, 6),
+                (Some("2026-11-30".to_string()), 6),
+                (Some("2026-12-31".to_string()), 6),
+            ]
+        );
     }
 
     #[test]
@@ -8616,6 +10242,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Claude,
             "test-project".to_string(),
+            "/fixture/project".to_string(),
             &messages,
             StatsMode::BillingTotal,
             None,
@@ -8654,6 +10281,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Claude,
             "test-project".to_string(),
+            "/fixture/project".to_string(),
             &messages,
             StatsMode::BillingTotal,
             None,
@@ -8684,6 +10312,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Qwen,
             "qwen-project".to_string(),
+            "/fixture/project".to_string(),
             &[message],
             StatsMode::BillingTotal,
             None,
@@ -8996,50 +10625,6 @@ mod tests {
         assert_eq!(stats.total_tokens, 6 + 222 + 28644 + 14732);
     }
 
-    /// `CodeBuddy` provider detection must be anchored under
-    /// `~/.codebuddy/projects`, not a substring match. Otherwise paths like
-    /// `/work/foo.codebuddy-test/...` get routed to `CodeBuddy` loaders that
-    /// then return empty / error, breaking stats for the actual provider.
-    /// Uses an injected home so the assertion is meaningful regardless of
-    /// the runner's environment.
-    #[test]
-    fn is_codebuddy_path_rejects_substring_lookalikes() {
-        let home = Path::new("/test-home/user");
-        // Substring-style matches that the OLD `path.contains(".codebuddy")`
-        // logic would have accepted — all must be rejected by the anchored
-        // version.
-        assert!(
-            !is_codebuddy_path_under("/work/foo.codebuddy-test/projects/abc.jsonl", home),
-            "name suffix lookalike must not match"
-        );
-        assert!(
-            !is_codebuddy_path_under("/Users/dev/notes/.codebuddy-clone/data.jsonl", home),
-            "hidden-dir lookalike must not match"
-        );
-        assert!(
-            !is_codebuddy_path_under("/tmp/sample.codebuddy.jsonl", home),
-            "filename containing the substring must not match"
-        );
-    }
-
-    /// Real-shaped `CodeBuddy` paths must still be detected. Mirrors the
-    /// runtime layout: `~/.codebuddy/projects/<project>/<session>.jsonl`.
-    /// Uses an injected home so the test does not silently skip on runners
-    /// without `$HOME` and does not depend on the actual user's filesystem.
-    #[test]
-    fn is_codebuddy_path_accepts_real_layout() {
-        let home = Path::new("/test-home/user");
-        let real = home
-            .join(".codebuddy")
-            .join("projects")
-            .join("my-project")
-            .join("session-1.jsonl");
-        assert!(
-            is_codebuddy_path_under(real.to_string_lossy().as_ref(), home),
-            "anchored detection must accept ~/.codebuddy/projects/.../*.jsonl"
-        );
-    }
-
     /// `oh-my-pi` provider detection must be anchored under
     /// `~/.omp/agent/sessions`, not a substring match, so lookalike paths
     /// (e.g. `/work/foo.omp-agent-test`) do not get routed to the ompi
@@ -9201,6 +10786,44 @@ mod tests {
             detect_session_provider("zcode:///home/jack/proj#sess-1"),
             StatsProvider::Zcode
         );
+        // Hermes Agent pseudo-paths route by scheme too.
+        assert_eq!(
+            detect_session_provider("hermes://default::dir:/home/jack/proj#20260101_s1"),
+            StatsProvider::Hermes
+        );
+        assert_eq!(
+            detect_project_provider("hermes://profile.coder::source:telegram"),
+            StatsProvider::Hermes
+        );
+        // Qoder transcripts are Claude-format JSONL: they route by the store
+        // they lie in (CLI and Qoder CN), Qoder projects by scheme.
+        for dot_dir in [".qoder", ".qoder-cn"] {
+            let transcript = temp
+                .path()
+                .join(dot_dir)
+                .join("projects")
+                .join("-u")
+                .join("s.jsonl");
+            assert_eq!(
+                detect_session_provider(&transcript.to_string_lossy()),
+                StatsProvider::Qoder
+            );
+        }
+        assert_eq!(
+            detect_project_provider("qoder:///work/app"),
+            StatsProvider::Qoder
+        );
+        // Cursor ACP pseudo-paths too, Windows workspaces included.
+        assert_eq!(
+            detect_session_provider(
+                "cursor-acp://E:\\P4\\testgo#00000000-0000-4000-8000-00000000000a"
+            ),
+            StatsProvider::CursorAcp
+        );
+        assert_eq!(
+            detect_project_provider("cursor-acp:///home/jack/proj"),
+            StatsProvider::CursorAcp
+        );
         // Claude files still route to Claude.
         assert_eq!(
             detect_session_provider(&format!("{home}/.claude/projects/-u/s.jsonl")),
@@ -9223,6 +10846,39 @@ mod tests {
                 StatsProvider::Zcode,
                 "zcode:///home/jack/proj"
             ),
+            "proj"
+        );
+    }
+
+    #[test]
+    fn hermes_project_names_come_from_the_pseudo_path() {
+        assert_eq!(
+            resolve_provider_project_name_from_session(
+                StatsProvider::Hermes,
+                "hermes://default::dir:/home/jack/proj#20260101_s1"
+            ),
+            "proj"
+        );
+        assert_eq!(
+            resolve_provider_project_name(
+                StatsProvider::Hermes,
+                "hermes://profile.coder::source:telegram"
+            ),
+            "Hermes (telegram) (coder)"
+        );
+    }
+
+    #[test]
+    fn cursor_acp_project_names_come_from_the_workspace_folder() {
+        assert_eq!(
+            resolve_provider_project_name_from_session(
+                StatsProvider::CursorAcp,
+                "cursor-acp://E:\\P4\\testgo#00000000-0000-4000-8000-00000000000a"
+            ),
+            "testgo"
+        );
+        assert_eq!(
+            resolve_provider_project_name(StatsProvider::CursorAcp, "cursor-acp:///home/jack/proj"),
             "proj"
         );
     }
@@ -9262,7 +10918,7 @@ mod tests {
         context_usage.insert(
             model_key,
             HashMap::from([(
-                272_001,
+                (None, 272_001),
                 ModelContextStats {
                     min_context_tokens: 272_001,
                     token_count: 300,
@@ -9282,6 +10938,88 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].service_tier.as_deref(), Some("fast"));
         assert_eq!(models[0].context_breakdown[0].min_context_tokens, 272_001);
+    }
+
+    /// Rows of one model are bucketed by the rate period of their UTC day and
+    /// the long-context tier; building and merging model stats keeps the
+    /// buckets apart.
+    #[test]
+    fn model_buckets_are_keyed_by_rate_period_and_tier_and_survive_merging() {
+        let at = |stamp: Option<&str>| stamp.and_then(parse_timestamp_utc);
+        let mut model_usage = HashMap::new();
+        let mut context_usage = HashMap::new();
+        let mut costs = HashMap::new();
+        // `gemini-2.5-pro`: periods until 2026-11-30 and 2026-12-31, then the
+        // own rates; long-context from 200k tokens.
+        let rows = [
+            (Some("2026-11-30T23:59:59Z"), 0),
+            (Some("2026-11-30T01:00:00Z"), 250_000),
+            (Some("2026-12-01T00:00:00Z"), 0),
+            (Some("2026-12-31T23:59:59Z"), 250_000),
+            (Some("2027-01-01T00:00:00Z"), 0),
+            (None, 250_000),
+        ];
+        for (stamp, context_tokens) in rows {
+            accumulate_model_usage(
+                &mut model_usage,
+                &mut context_usage,
+                &mut costs,
+                ModelUsageUpdate {
+                    model_name: "gemini-2.5-pro",
+                    service_tier: None,
+                    totals: (100, 10, 0, 0, 0, 110),
+                    cache_creation_tokens_1h: 0,
+                    context_tokens,
+                    source_cost: None,
+                    timestamp: at(stamp),
+                },
+            );
+        }
+        let key = model_usage_key("gemini-2.5-pro", None);
+        let expected: Vec<(Option<&str>, u64)> = vec![
+            (None, 0),
+            (None, 200_001),
+            (Some("2026-11-30"), 0),
+            (Some("2026-11-30"), 200_001),
+            (Some("2026-12-31"), 0),
+            (Some("2026-12-31"), 200_001),
+        ];
+        let mut keys: Vec<_> = context_usage[&key].keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, expected, "one bucket per period and tier");
+        for (bucket_key, bucket) in &context_usage[&key] {
+            assert_eq!(bucket.input_tokens, 100, "{bucket_key:?}: one row each");
+            assert_eq!(bucket.rates_until.as_deref(), bucket_key.0);
+            assert_eq!(bucket.min_context_tokens, bucket_key.1);
+        }
+
+        // Built (ordered by period, then tier), then merged twice into
+        // another aggregate, as a project of two files is.
+        let models = build_model_stats(StatsProvider::Claude, model_usage, context_usage, costs);
+        let built: Vec<(Option<&str>, u64)> = models[0]
+            .context_breakdown
+            .iter()
+            .map(|b| (b.rates_until.as_deref(), b.min_context_tokens))
+            .collect();
+        assert_eq!(built, expected);
+        let mut merged_usage = HashMap::new();
+        let mut merged_context: ModelContextUsageMap = HashMap::new();
+        let mut merged_costs = HashMap::new();
+        for _ in 0..2 {
+            merge_model_stats(
+                &mut merged_usage,
+                &mut merged_context,
+                &mut merged_costs,
+                models.clone(),
+            );
+        }
+        let mut merged_keys: Vec<_> = merged_context[&key].keys().copied().collect();
+        merged_keys.sort_unstable();
+        assert_eq!(merged_keys, expected);
+        for (bucket_key, bucket) in &merged_context[&key] {
+            assert_eq!(bucket.input_tokens, 200, "{bucket_key:?}");
+            assert_eq!(bucket.rates_until.as_deref(), bucket_key.0);
+        }
     }
 
     #[test]

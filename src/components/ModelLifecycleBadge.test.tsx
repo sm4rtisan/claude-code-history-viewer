@@ -38,4 +38,32 @@ describe("ModelLifecycleBadge", () => {
     render(<ModelLifecycleBadge model="gpt-4.1-nano" />);
     expect(screen.getByText("retires 2026-10-23")).toBeTruthy();
   });
+
+  it("marks a shutdown in red and says new requests fail", () => {
+    render(<ModelLifecycleBadge model="gpt-5-codex" />);
+    const badge = screen.getByText("retired 2026-07-23");
+    expect(badge.getAttribute("title")).toContain("fail");
+    expect(badge.className).toContain("bg-red-500/10");
+  });
+
+  it("describes a rerouted retirement as routing, not failing", () => {
+    vi.setSystemTime(new Date(2026, 11, 8, 12));
+    render(<ModelLifecycleBadge model="gemini-2.5-pro" />);
+    const badge = screen.getByText("retired 2026-12-01");
+    const hint = badge.getAttribute("title") ?? "";
+    expect(hint).toContain("gemini-3.8-flash");
+    expect(hint).toContain("still work");
+    expect(hint).not.toContain("fail");
+    // The routing target is the replacement; it is not named twice.
+    expect(hint).not.toContain("Recommended replacement");
+    expect(badge.getAttribute("aria-label")).toContain(hint);
+    expect(badge.className).toContain("bg-amber-500/10");
+  });
+
+  it("announces an upcoming reroute before the date", () => {
+    vi.setSystemTime(new Date(2026, 11, 8, 12));
+    render(<ModelLifecycleBadge model="gemini-4-argon" />);
+    const hint = screen.getByText("retires 2026-12-15").getAttribute("title") ?? "";
+    expect(hint).toContain("will send requests for this model to gemini-4-carbon");
+  });
 });

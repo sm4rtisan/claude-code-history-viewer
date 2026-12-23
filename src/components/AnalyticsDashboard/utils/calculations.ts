@@ -5,22 +5,28 @@
  */
 
 import pricingTable from "@/data/model-pricing.json";
+import { changePercent } from "@/lib/format/number";
+import type { GrowthTrend } from "../types";
 
 /**
- * Calculate growth rate between two values
+ * Classify the change from `previous` to `current`.
+ *
+ * `floor` is the smallest previous value a percentage is meaningful against:
+ * below it only the direction is reported, and a zero base is `new` (or
+ * `none` when both are zero).
  */
-export const calculateGrowthRate = (current: number, previous: number): number => {
-  if (previous === 0) return 0;
-  return Math.round(((current - previous) / previous) * 100);
-};
-
-/**
- * Format large numbers with precision (K, M suffixes)
- */
-export const formatNumber = (num: number): string => {
-  if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
-  if (num >= 1000) return `${(num / 1000).toFixed(1)}K`;
-  return num.toString();
+export const calculateGrowthTrend = (
+  current: number,
+  previous: number,
+  floor: number,
+): GrowthTrend => {
+  if (previous === 0) return current === 0 ? { kind: "none" } : { kind: "new" };
+  if (previous < floor) {
+    if (current > previous) return { kind: "up-small-base" };
+    if (current < previous) return { kind: "down-small-base" };
+    return { kind: "flat" };
+  }
+  return { kind: "pct", value: changePercent(previous, current) };
 };
 
 /**
@@ -36,6 +42,17 @@ export const formatNumber = (num: number): string => {
  * threshold. `cacheWrite` is the 5-minute/default write rate;
  * `cacheWriteOneHour` is optional because not every provider publishes a
  * separate one-hour cache rate.
+ *
+ * Providers also change list prices on a fixed date (a promotion ends, a
+ * deprecated model is routed to another). An entry's own rates are the
+ * current (latest known) ones; `earlierRates` lists the rate sets that applied
+ * before, each up to and including its `until` date, ascending. A period is a
+ * full `ModelPricing` that replaces the entry's rates whole, context and
+ * service tiers included. The backend decides which period a request falls
+ * in from the request's **UTC** calendar day and sends it as the bucket's
+ * `rates_until` (`ratesUntil` here); no `ratesUntil`, or one the entry does
+ * not list, is the entry's own rates. Add a scheduled change as described in
+ * `docs/pricing-sources/README.md`.
  */
 export interface ModelPricing {
   input: number;
@@ -48,6 +65,11 @@ export interface ModelPricing {
   serviceTiers?: Record<string, ModelPricing>;
 }
 
+/** One `earlierRates` period: the rates up to and including `until` (UTC, `YYYY-MM-DD`). */
+export interface EarlierModelPricing extends ModelPricing {
+  until: string;
+}
+
 interface ModelPricingEntry extends ModelPricing {
   provider: "anthropic" | "openai" | "google" | "xai" | "minimax";
   /** Official page the rates were read from. */
@@ -58,7 +80,14 @@ interface ModelPricingEntry extends ModelPricing {
   deprecatedAt?: string;
   /** Provider-recommended replacement model id, when announced with the retirement. */
   replacedBy?: string;
+  /**
+   * Model the provider sends this model's requests to from `deprecatedAt` on,
+   * when it reroutes them instead of rejecting them. Requests keep working.
+   */
+  routedTo?: string;
   note?: string;
+  /** Rate sets before the entry's own rates, ascending by `until`. */
+  earlierRates?: EarlierModelPricing[];
 }
 
 interface ModelPricingTable {
@@ -75,6 +104,11 @@ export interface ModelPriceOptions {
   cacheWriteTtl?: CacheWriteTtl;
   /** Provider billing tier, e.g. OpenAI's `standard` or `fast`. */
   serviceTier?: string;
+  /**
+   * `until` of the `earlierRates` period the request falls in (the bucket's
+   * `rates_until`); absent is the model's own, latest rates.
+   */
+  ratesUntil?: string;
   /** Providers such as Gemini and OpenCode may expose reasoning separately from output. */
   reasoningTokens?: number;
 }
@@ -114,6 +148,7 @@ const SOURCE_COST_ONLY_PROVIDER_IDS = new Set([
   "copilot",
   "cursor",
   "cursor-agent",
+  "hermes",
   "kilo",
   "opencode",
 ]);
@@ -138,6 +173,7 @@ const findModelPricing = (
   providerId?: string,
   contextTokens = 0,
   serviceTier?: string,
+  ratesUntil?: string,
 ): ModelPricing | null => {
   // A provider id is part of the billing identity. These products can route
   // the same model through a subscription, proxy, or markup that cannot be
@@ -158,7 +194,11 @@ const findModelPricing = (
   const normalizedServiceTier = rawServiceTier === "priority" ? "fast" : rawServiceTier;
   const candidates = SORTED_MODEL_PRICING_ENTRIES
     .filter(([key]) => matchesModelKey(normalizedModelName, key))
-    .flatMap(([key, basePricing]) => {
+    .flatMap(([key, entry]) => {
+      const basePricing: ModelPricing =
+        (ratesUntil === undefined
+          ? undefined
+          : entry.earlierRates?.find((period) => period.until === ratesUntil)) ?? entry;
       const pricing = normalizedServiceTier
         ? basePricing.serviceTiers?.[normalizedServiceTier] ?? basePricing
         : basePricing;
@@ -191,6 +231,8 @@ export interface ModelLifecycle {
   status: "active" | "retiring" | "retired";
   deprecatedAt?: string;
   replacedBy?: string;
+  /** Set when requests are rerouted to this model after `deprecatedAt` instead of failing. */
+  routedTo?: string;
 }
 
 /** Days before a shutdown date at which a model is reported as `retiring`. */
@@ -222,7 +264,12 @@ export const getModelLifecycle = (
     : entry.deprecatedAt <= horizonIso
       ? "retiring"
       : "active";
-  return { status, deprecatedAt: entry.deprecatedAt, replacedBy: entry.replacedBy };
+  return {
+    status,
+    deprecatedAt: entry.deprecatedAt,
+    replacedBy: entry.replacedBy,
+    ...(entry.routedTo ? { routedTo: entry.routedTo } : {}),
+  };
 };
 
 /**
@@ -241,6 +288,7 @@ export const calculateModelPrice = (
     options.providerId,
     options.contextTokens ?? 0,
     options.serviceTier,
+    options.ratesUntil,
   );
 
   if (!modelPricing) return null;
@@ -262,21 +310,22 @@ export const calculateModelPrice = (
   return inputCost + outputCost + cacheWriteCost + cacheReadCost;
 };
 
-/**
- * Format a number as a currency string (USD)
- */
-export const formatCurrency = (value: number): string =>
-  `$${value.toLocaleString(undefined, {
-    minimumFractionDigits: value >= 100 ? 0 : 2,
-    maximumFractionDigits: value >= 100 ? 0 : 2,
-  })}`;
+type HeatLevel = "empty" | "low" | "medium" | "high";
+
+/** The heatmap step an activity intensity (0-1) falls in. */
+const getHeatLevel = (intensity: number): HeatLevel => {
+  if (intensity === 0) return "empty";
+  if (intensity <= 0.3) return "low";
+  if (intensity <= 0.6) return "medium";
+  return "high";
+};
 
 /**
  * Get heatmap color based on intensity
  */
-export const getHeatColor = (intensity: number): string => {
-  if (intensity === 0) return "var(--heatmap-empty)";
-  if (intensity <= 0.3) return "var(--heatmap-low)";
-  if (intensity <= 0.6) return "var(--heatmap-medium)";
-  return "var(--heatmap-high)";
-};
+export const getHeatColor = (intensity: number): string =>
+  `var(--heatmap-${getHeatLevel(intensity)})`;
+
+/** Text color readable on the cell `getHeatColor(intensity)` fills. */
+export const getHeatTextColor = (intensity: number): string =>
+  `var(--heatmap-${getHeatLevel(intensity)}-foreground)`;

@@ -5,10 +5,13 @@
  * Supports both DOM-based scrolling and virtualizer-based scrolling.
  */
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
 import type { OverlayScrollbarsComponentRef } from "overlayscrollbars-react";
 import type { Virtualizer } from "@tanstack/react-virtual";
 import { SCROLL_HIGHLIGHT_DELAY_MS } from "../types";
+import { scrollBehavior } from "@/utils/motion";
+import { rowScrollAlign } from "../helpers/rowScrollAlign";
+import type { MessageUpdateKind } from "@/store/slices/messageSlice";
 
 // Scroll behavior constants
 const SCROLL_RETRY_DELAY_MS = 50;
@@ -18,11 +21,58 @@ const SCROLL_THRESHOLD_PX = 100;
 const MIN_MESSAGES_FOR_SCROLL_BUTTONS = 5;
 const SCROLL_BOTTOM_TOLERANCE_PX = 5;
 const MAX_SCROLL_RETRY_ATTEMPTS = 3;
+const EMPTY_MESSAGE_UUIDS: readonly string[] = [];
+
+// A newly mounted row above a hit can grow before the new scrollHeight
+// commits. The old maximum clips the virtualizer's adjustment near the end
+// of a transcript. Recheck once after the measurement and layout paints.
+function checkMatchAfterLayout(
+  viewport: HTMLElement,
+  getMark: () => Element | null,
+  finish: () => void,
+  smooth: boolean,
+) {
+  const input = new AbortController();
+  const check = () => {
+    input.abort();
+    const mark = getMark();
+    const box = mark?.getBoundingClientRect();
+    const bounds = viewport.getBoundingClientRect();
+    if (box && (box.top < bounds.top || box.bottom > bounds.bottom)) {
+      mark?.scrollIntoView({ behavior: "auto", block: "center" });
+    }
+    finish();
+  };
+  // A previous prefix may still be scrolling as the next hit is measured.
+  // Give a smooth scroll time to finish before a single visibility check.
+  let frame: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (smooth) {
+    timer = setTimeout(check, 500);
+  } else {
+    frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(check);
+    });
+  }
+  const stop = () => {
+    input.abort();
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    clearTimeout(timer);
+  };
+  const onInput = () => {
+    stop();
+    finish();
+  };
+  for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+    viewport.addEventListener(type, onInput, { capture: true, passive: true, signal: input.signal });
+  }
+  return stop;
+}
 
 interface UseScrollNavigationOptions {
   scrollContainerRef: React.RefObject<OverlayScrollbarsComponentRef | null>;
-  currentMatchUuid: string | null;
-  currentMatchIndex: number;
+  /** Stable across pagination. A new selection gets a new object, even on wrap. */
+  currentMatch: { messageUuid: string; matchIndex: number } | null;
   messagesLength: number;
   selectedSessionId?: string;
   isLoading: boolean;
@@ -32,16 +82,18 @@ interface UseScrollNavigationOptions {
   getScrollIndex?: (uuid: string) => number | null;
   /** Whether the scroll element is ready (OverlayScrollbars initialized) */
   scrollElementReady?: boolean;
+  /** The virtual range already contains the whole transcript window. */
+  allRowsMounted?: boolean;
   /** When set, skip auto-scroll-to-bottom so the target useEffect can scroll instead */
   targetMessageUuid?: string | null;
+  /** The end of a historical window must not trigger live follow. */
+  hasNewerMessages?: boolean;
   /** Reports whether the message viewport is close enough to live-follow new writes. */
   onNearBottomChange?: (nearBottom: boolean) => void;
-  /**
-   * Key of the FIRST list item. When the list grows while this key changes,
-   * older messages were PREPENDED (chat-style pagination) — auto-scroll to
-   * bottom must not fire in that case.
-   */
-  firstItemKey?: string | null;
+  /** Chronological source UUIDs, before display filtering and row grouping. */
+  messageUuids?: readonly string[];
+  /** Only a live refresh may follow; older-page loads and filter reloads may not. */
+  messageUpdateKind?: MessageUpdateKind;
 }
 
 interface UseScrollNavigationReturn {
@@ -50,34 +102,39 @@ interface UseScrollNavigationReturn {
   scrollToTop: () => void;
   scrollToBottom: () => void;
   getScrollViewport: () => HTMLElement | null;
+  /** Suppress edge pagination while a match is about to be revealed. */
+  matchScrollPendingRef: React.RefObject<boolean>;
   /** Session ID for which scroll is ready (compare with current session) */
   scrollReadyForSessionId: string | null;
 }
 
 export const useScrollNavigation = ({
   scrollContainerRef,
-  currentMatchUuid,
-  currentMatchIndex,
+  currentMatch,
   messagesLength,
   selectedSessionId,
   isLoading,
   virtualizer,
   getScrollIndex,
   scrollElementReady = false,
+  allRowsMounted = false,
   targetMessageUuid,
   onNearBottomChange,
-  firstItemKey = null,
+  hasNewerMessages = false,
+  messageUuids = EMPTY_MESSAGE_UUIDS,
+  messageUpdateKind = "replace",
 }: UseScrollNavigationOptions): UseScrollNavigationReturn => {
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [showScrollToTop, setShowScrollToTop] = useState(false);
   // 스크롤이 완료된 세션 ID (현재 세션과 비교하여 오버레이 표시 여부 결정)
   const [scrollReadyForSessionId, setScrollReadyForSessionId] = useState<string | null>(null);
-  const scrollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const matchScrollPendingRef = useRef(false);
+  const bottomFrame = useRef<number | null>(null);
+  const bottomRetry = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Tracks whether user is near bottom for auto-scroll on new messages
   const isNearBottomRef = useRef(true);
   const lastReportedNearBottomRef = useRef<boolean | null>(null);
-  const prevMessagesLengthRef = useRef(0);
-  const prevFirstItemKeyRef = useRef<string | null>(null);
+  const prevMessageUuidsRef = useRef<readonly string[]>(EMPTY_MESSAGE_UUIDS);
 
   // Helper to get the scroll viewport element
   const getScrollViewport = useCallback(() => {
@@ -85,7 +142,8 @@ export const useScrollNavigation = ({
   }, [scrollContainerRef]);
 
   const reportNearBottom = useCallback(
-    (nearBottom: boolean) => {
+    (nearWindowBottom: boolean) => {
+      const nearBottom = nearWindowBottom && !hasNewerMessages;
       isNearBottomRef.current = nearBottom;
       if (lastReportedNearBottomRef.current === nearBottom) {
         return;
@@ -94,53 +152,56 @@ export const useScrollNavigation = ({
       lastReportedNearBottomRef.current = nearBottom;
       onNearBottomChange?.(nearBottom);
     },
-    [onNearBottomChange],
+    [onNearBottomChange, hasNewerMessages],
   );
 
-  // 맨 아래로 스크롤하는 함수
+  // A delayed correction at the bottom of a *different* page looks like
+  // scrolling forward and can fetch page after page before a match appears.
+  const cancelBottomScroll = useCallback(() => {
+    if (bottomFrame.current !== null) cancelAnimationFrame(bottomFrame.current);
+    if (bottomRetry.current !== null) clearTimeout(bottomRetry.current);
+    bottomFrame.current = null;
+    bottomRetry.current = null;
+  }, []);
+
+  useLayoutEffect(() => cancelBottomScroll, [
+    cancelBottomScroll, selectedSessionId, isLoading, scrollElementReady,
+    currentMatch, targetMessageUuid, hasNewerMessages,
+  ]);
+
   const scrollToBottom = useCallback(() => {
+    cancelBottomScroll();
     const element = getScrollViewport();
+    const virtual = !!virtualizer && messagesLength > 0;
+    if (virtual) virtualizer.scrollToIndex(messagesLength - 1, { align: "end" });
+    if (!element) return;
 
-    // Use virtualizer if available
-    if (virtualizer && messagesLength > 0) {
-      // First, scroll to last index
-      virtualizer.scrollToIndex(messagesLength - 1, { align: "end" });
-
-      // Then, ensure we're truly at the bottom using DOM scroll
-      // This compensates for height estimation inaccuracies
-      if (element) {
-        // Wait for virtualizer to render, then force scroll to absolute bottom
-        setTimeout(() => {
-          element.scrollTop = element.scrollHeight;
-          // Retry if not at bottom (height estimation may cause slight offset)
-          setTimeout(() => {
-            if (element.scrollTop < element.scrollHeight - element.clientHeight - SCROLL_BOTTOM_TOLERANCE_PX) {
-              element.scrollTop = element.scrollHeight;
-            }
-          }, SCROLL_RETRY_DELAY_MS);
-        }, SCROLL_RETRY_DELAY_MS);
-      }
-      return;
-    }
-
-    // Fallback to DOM-based scrolling
-    if (element) {
-      // 여러 번 시도하여 확실히 맨 아래로 이동
-      const attemptScroll = (attempts = 0) => {
+    // Virtual rows settle over several frames. Keep one cancellable retry
+    // chain, including for browsers that need a second DOM scroll.
+    const remaining = () => element.scrollHeight - element.clientHeight - element.scrollTop;
+    const align = (pass: number) => {
+      bottomRetry.current = null;
+      if (getScrollViewport() !== element) return;
+      if (pass === 0 || remaining() > SCROLL_BOTTOM_TOLERANCE_PX) {
         element.scrollTop = element.scrollHeight;
-        if (
-          attempts < MAX_SCROLL_RETRY_ATTEMPTS &&
-          element.scrollTop < element.scrollHeight - element.clientHeight - SCROLL_BOTTOM_TOLERANCE_PX * 2
-        ) {
-          setTimeout(() => attemptScroll(attempts + 1), SCROLL_RETRY_DELAY_MS);
-        }
-      };
-      attemptScroll();
+      }
+      const retry = virtual
+        ? pass === 0
+        : pass < MAX_SCROLL_RETRY_ATTEMPTS && remaining() > SCROLL_BOTTOM_TOLERANCE_PX * 2;
+      if (retry) {
+        bottomRetry.current = setTimeout(() => align(pass + 1), SCROLL_RETRY_DELAY_MS);
+      }
+    };
+    if (virtual) {
+      bottomRetry.current = setTimeout(() => align(0), SCROLL_RETRY_DELAY_MS);
+    } else {
+      align(0);
     }
-  }, [getScrollViewport, virtualizer, messagesLength]);
+  }, [cancelBottomScroll, getScrollViewport, virtualizer, messagesLength]);
 
   // 맨 위로 스크롤하는 함수
   const scrollToTop = useCallback(() => {
+    cancelBottomScroll();
     // Use virtualizer if available
     if (virtualizer) {
       virtualizer.scrollToIndex(0, { align: "start" });
@@ -150,9 +211,9 @@ export const useScrollNavigation = ({
     // Fallback to DOM-based scrolling
     const viewport = getScrollViewport();
     if (viewport) {
-      viewport.scrollTo({ top: 0, behavior: "smooth" });
+      viewport.scrollTo({ top: 0, behavior: scrollBehavior() });
     }
-  }, [getScrollViewport, virtualizer]);
+  }, [cancelBottomScroll, getScrollViewport, virtualizer]);
 
   // 현재 매치된 하이라이트 텍스트로 스크롤 이동
   const scrollToHighlight = useCallback((matchUuid: string | null) => {
@@ -167,109 +228,126 @@ export const useScrollNavigation = ({
 
     const viewport = getScrollViewport();
 
-    // Prefer the active highlight if the target message is already rendered:
-    // scroll straight to the occurrence instead of first jumping the whole
-    // message into view, which caused a visible double-scroll. (#429)
-    const activeHighlight = viewport ? findActiveHighlight(viewport) : null;
-    if (activeHighlight) {
-      activeHighlight.scrollIntoView({ behavior: "smooth", block: "center" });
-      return;
+    // The whole message, when there is no highlight to aim at: centred, or
+    // from its start when it is taller than the viewport (rowScrollAlign).
+    const revealMessage = (root: HTMLElement) => {
+      const messageElement = root.querySelector(messageSelector);
+      if (!messageElement) return;
+      messageElement.scrollIntoView({
+        behavior: scrollBehavior(),
+        block: rowScrollAlign(messageElement.getBoundingClientRect().height, root.clientHeight),
+      });
+    };
+
+    // Never jump to the whole row first when the occurrence is mounted (#429).
+    // WKWebView can drop a smooth scroll in the same frame that expanding
+    // the match first causes overflow. Allow that layout to paint once.
+    const mounted = viewport && findActiveHighlight(viewport);
+    const index = !mounted && virtualizer && getScrollIndex ? getScrollIndex(matchUuid) : null;
+    if (virtualizer && index !== null) {
+      const rowHeight = virtualizer.measurementsCache[index]?.size ?? 0;
+      virtualizer.scrollToIndex(index, { align: rowScrollAlign(rowHeight, viewport?.clientHeight ?? 0) });
     }
 
-    // Target message isn't rendered yet (virtualized off-screen) — bring it in
-    // via the virtualizer, then scroll to its highlight once it mounts.
-    if (virtualizer && getScrollIndex) {
-      const index = getScrollIndex(matchUuid);
-      if (index !== null) {
-        virtualizer.scrollToIndex(index, { align: "center" });
-        setTimeout(() => {
-          const vp = getScrollViewport();
-          if (!vp) return;
-          const highlightElement = findActiveHighlight(vp);
-          if (highlightElement) {
-            highlightElement.scrollIntoView({ behavior: "smooth", block: "center" });
-            return;
-          }
-          // No highlight in the now-rendered message (e.g. match outside the
-          // visible text window) — center the message as a fallback.
-          const messageElement = vp.querySelector(messageSelector);
-          messageElement?.scrollIntoView({ behavior: "smooth", block: "center" });
-        }, 100);
-        return;
-      }
-    }
-
-    // DOM-only fallback (no virtualizer): center the message.
-    const messageElement = viewport?.querySelector(messageSelector);
-    messageElement?.scrollIntoView({ behavior: "smooth", block: "center" });
+    return {
+      waitForMount: index !== null,
+      reveal: () => {
+        // Measurement can replace the mark. Re-read it after the paint.
+        const vp = getScrollViewport();
+        if (!vp || (viewport && viewport !== vp)) return;
+        const highlight = findActiveHighlight(vp);
+        if (!highlight) {
+          revealMessage(vp);
+          return;
+        }
+        // Highlighting can expand a preview to several screens. On WebKit a
+        // smooth scroll can finish at the old offset after a preceding row
+        // resizes. Use the measured height of the expanded message.
+        const height = virtualizer
+          ? highlight.closest(messageSelector)?.getBoundingClientRect().height ?? 0
+          : 0;
+        const tall = rowScrollAlign(height, vp.clientHeight) === "start";
+        const behavior = tall ? "auto" : scrollBehavior();
+        highlight.scrollIntoView({ behavior, block: "center" });
+        if (!tall && !virtualizer) return;
+        return {
+          viewport: vp,
+          smooth: behavior === "smooth",
+          getMark: () => getScrollViewport() === vp ? findActiveHighlight(vp) : null,
+        };
+      },
+    };
   }, [getScrollViewport, virtualizer, getScrollIndex]);
 
-  // 메시지 로드 완료 후 스크롤 실행
-  // scrollReadyForSessionId !== selectedSessionId 면 스크롤 필요
+  // Set the initial offset on the sized spacer first. Once the virtualizer
+  // sees that scroll, reveal the tail without mounting the first viewport too.
   useEffect(() => {
-    // 이전 타이머 정리
-    if (scrollTimeoutRef.current) {
-      clearTimeout(scrollTimeoutRef.current);
-      scrollTimeoutRef.current = null;
-    }
-
-    // 스크롤 요소가 준비되지 않았으면 대기
-    if (!scrollElementReady) {
+    if (!scrollElementReady || !messagesLength || isLoading || !selectedSessionId ||
+      scrollReadyForSessionId === selectedSessionId) return;
+    if (targetMessageUuid || currentMatch || hasNewerMessages) {
+      setScrollReadyForSessionId(selectedSessionId);
       return;
     }
 
-    // 메시지가 있고 로딩 완료되고 현재 세션에 대해 스크롤이 안된 상태일 때
-    if (
-      messagesLength > 0 &&
-      !isLoading &&
-      selectedSessionId &&
-      scrollReadyForSessionId !== selectedSessionId
-    ) {
-      // targetMessageUuid가 있으면 scrollToBottom을 건너뛰고 target scroll에 위임
-      if (targetMessageUuid) {
-        setScrollReadyForSessionId(selectedSessionId);
-        return;
-      }
-      if (import.meta.env.DEV) {
-        console.log(`[useScrollNavigation] Starting scroll for session ${selectedSessionId?.slice(-8)}, messages: ${messagesLength}`);
-      }
-
-      // 즉시 준비 완료 표시하여 UI 표시 (스크롤은 별도로 진행)
+    scrollToBottom();
+    if (allRowsMounted) {
       setScrollReadyForSessionId(selectedSessionId);
-
-      // RAF 2프레임 후 스크롤 (virtualizer 렌더링 대기)
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          scrollToBottom();
-          // 스크롤 보정을 위한 짧은 지연 후 재시도
-          scrollTimeoutRef.current = setTimeout(() => {
-            scrollToBottom();
-            if (import.meta.env.DEV) {
-              console.log(`[useScrollNavigation] Scroll complete for session ${selectedSessionId?.slice(-8)}`);
-            }
-          }, 50);
-        });
-      });
+      return;
     }
+    const reveal = requestAnimationFrame(() => setScrollReadyForSessionId(selectedSessionId));
+    return () => cancelAnimationFrame(reveal);
+  }, [
+    messagesLength, isLoading, selectedSessionId, scrollReadyForSessionId,
+    scrollToBottom, scrollElementReady, allRowsMounted, targetMessageUuid, currentMatch, hasNewerMessages,
+  ]);
 
-    // 클린업
-    return () => {
-      if (scrollTimeoutRef.current) {
-        clearTimeout(scrollTimeoutRef.current);
-      }
+  // A match can arrive before its page. Consume the request only once the
+  // row is available, then let the reader page in either direction freely.
+  const matchRevealed = useRef(false);
+  useLayoutEffect(() => {
+    matchRevealed.current = false;
+  }, [currentMatch, selectedSessionId]);
+
+  // Changing the page can deliver a scroll event from the old viewport
+  // before the new virtual rows mount. Arm the guard before browser layout.
+  useLayoutEffect(() => {
+    if (!currentMatch || matchRevealed.current) return;
+    const { messageUuid } = currentMatch;
+    if (virtualizer && getScrollIndex && getScrollIndex(messageUuid) === null) return;
+
+    matchScrollPendingRef.current = true;
+    let cancelCheck: (() => void) | undefined;
+    const finish = () => {
+      matchRevealed.current = true;
+      matchScrollPendingRef.current = false;
     };
-  }, [messagesLength, isLoading, selectedSessionId, scrollReadyForSessionId, scrollToBottom, scrollElementReady, targetMessageUuid]);
+    let correction: ReturnType<typeof setTimeout> | undefined;
+    // The result page has committed. Start on the next frame and reserve
+    // the settling delay for rows the virtualizer still needs to mount.
+    let frame = requestAnimationFrame(() => {
+      const target = scrollToHighlight(messageUuid);
+      if (!target) return finish();
+      const reveal = () => {
+        const mark = target.reveal();
+        if (!mark) return finish();
+        // A smooth scroll must not block user paging while it animates.
+        if (mark.smooth) finish();
+        cancelCheck = checkMatchAfterLayout(mark.viewport, mark.getMark, finish, mark.smooth);
+      };
+      if (target.waitForMount) {
+        correction = setTimeout(reveal, SCROLL_HIGHLIGHT_DELAY_MS);
+      } else {
+        frame = requestAnimationFrame(reveal);
+      }
+    });
 
-  // 현재 매치 변경 시 해당 하이라이트로 스크롤
-  useEffect(() => {
-    if (currentMatchUuid) {
-      // DOM 업데이트 후 스크롤 (렌더링 완료 대기)
-      const timer = setTimeout(() => {
-        scrollToHighlight(currentMatchUuid);
-      }, SCROLL_HIGHLIGHT_DELAY_MS);
-      return () => clearTimeout(timer);
-    }
-  }, [currentMatchUuid, currentMatchIndex, scrollToHighlight]);
+    return () => {
+      cancelCheck?.();
+      matchScrollPendingRef.current = false;
+      cancelAnimationFrame(frame);
+      clearTimeout(correction);
+    };
+  }, [currentMatch, getScrollIndex, virtualizer, scrollToHighlight, selectedSessionId]);
 
   // 스크롤 이벤트 최적화 (쓰로틀링 적용)
   useEffect(() => {
@@ -327,40 +405,44 @@ export const useScrollNavigation = ({
     };
   }, [messagesLength, getScrollViewport, reportNearBottom]);
 
-  // Reset prevMessagesLength on session switch
+  // A new session establishes its own source window and near-bottom state.
   useEffect(() => {
-    prevMessagesLengthRef.current = 0;
-    prevFirstItemKeyRef.current = null;
+    prevMessageUuidsRef.current = EMPTY_MESSAGE_UUIDS;
     lastReportedNearBottomRef.current = null;
     reportNearBottom(true);
   }, [selectedSessionId, reportNearBottom]);
 
   // Auto-scroll to bottom when new messages arrive and user was already at bottom
   useEffect(() => {
-    const prevLength = prevMessagesLengthRef.current;
-    prevMessagesLengthRef.current = messagesLength;
+    const previous = prevMessageUuidsRef.current;
+    prevMessageUuidsRef.current = messageUuids;
 
-    // Growth with a changed head = older page PREPENDED — keep the viewport
-    // where it is (the prepend anchor in MessageViewer handles compensation).
-    const prevFirstKey = prevFirstItemKeyRef.current;
-    prevFirstItemKeyRef.current = firstItemKey;
-    const isPrepend =
-      prevLength > 0 && messagesLength > prevLength && prevFirstKey !== firstItemKey;
+    // A latest-N refresh can evict the head and grow, retain, or shrink the
+    // rendered row count. Prove a new source suffix after the old tail instead
+    // of inferring prepend from the head or append from virtual-row growth.
+    // Retained-tail overlap also rejects deletion and reordered old messages.
+    const previousTail = previous.at(-1);
+    const nextTail = messageUuids.at(-1);
+    const previousTailIndex = previousTail ? messageUuids.indexOf(previousTail) : -1;
+    const hasNewTail =
+      previousTailIndex >= 0 &&
+      previousTailIndex < messageUuids.length - 1 &&
+      nextTail !== undefined &&
+      !previous.includes(nextTail);
 
     if (
-      prevLength > 0 &&
-      messagesLength > prevLength &&
-      !isPrepend &&
+      messageUpdateKind === "tail-refresh" &&
+      hasNewTail &&
+      messagesLength > 0 &&
       isNearBottomRef.current &&
       !targetMessageUuid &&
       scrollReadyForSessionId === selectedSessionId
     ) {
-      const rafId = requestAnimationFrame(() => {
-        scrollToBottom();
-      });
+      const rafId = requestAnimationFrame(scrollToBottom);
+      bottomFrame.current = rafId;
       return () => cancelAnimationFrame(rafId);
     }
-  }, [messagesLength, firstItemKey, scrollToBottom, scrollReadyForSessionId, selectedSessionId, targetMessageUuid]);
+  }, [messageUuids, messageUpdateKind, messagesLength, scrollToBottom, scrollReadyForSessionId, selectedSessionId, targetMessageUuid]);
 
   return {
     showScrollToTop,
@@ -368,6 +450,7 @@ export const useScrollNavigation = ({
     scrollToTop,
     scrollToBottom,
     getScrollViewport,
+    matchScrollPendingRef,
     scrollReadyForSessionId,
   };
 };

@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+/// `Option<Value>` normally collapses JSON null into absence. Raw metadata must not.
+fn deserialize_present_json<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TokenUsage {
     #[serde(alias = "inputTokens", alias = "input")]
@@ -80,7 +88,11 @@ pub struct RawLogEntry {
     pub message: Option<MessageContent>,
     #[serde(rename = "toolUse")]
     pub tool_use: Option<serde_json::Value>,
-    #[serde(rename = "toolUseResult")]
+    #[serde(
+        rename = "toolUseResult",
+        default,
+        deserialize_with = "deserialize_present_json"
+    )]
     pub tool_use_result: Option<serde_json::Value>,
     #[serde(rename = "isSidechain")]
     pub is_sidechain: Option<bool>,
@@ -128,14 +140,87 @@ pub struct RawLogEntry {
     pub microcompact_metadata: Option<serde_json::Value>,
     pub content: Option<serde_json::Value>,
 
+    // Attachment payload (for type: "attachment")
+    pub attachment: Option<serde_json::Value>,
+
     // Meta message flag (internal/command-related messages)
     #[serde(rename = "isMeta")]
     pub is_meta: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl RawLogEntry {
+    /// A message the user sends while Claude Code is working is written as an
+    /// `attachment` line (`queued_command`, `commandMode: "prompt"`,
+    /// `origin.kind: "human"`), not as a `user` line (#815). Turn such a line
+    /// into the user message it is. Every other line is left unchanged,
+    /// including queued commands that are not user input (`task-notification`).
+    ///
+    /// Producer evidence (Claude Code is closed source; its 2.1.285 bundle):
+    /// the attachment is built as `{type:"queued_command", prompt,
+    /// source_uuid, commandMode: w.mode, origin, timestamp, isMeta, …}`, and
+    /// its origin is `{kind:"human"}` only for a human sender (otherwise
+    /// absent, `task-notification`, `peer`, or `unclassified` for forwarded
+    /// intents). `prompt` is text, or content blocks when images were pasted.
+    /// Real records: 5 local `queued_command` lines (2.1.280 and 2.1.281) all
+    /// had `commandMode: "task-notification"`, attachment keys
+    /// `commandMode, prompt, source_uuid, timestamp, type`, and no `origin`;
+    /// the human-prompt shape is the one reported in #815. A line without
+    /// `origin.kind: "human"` is not promoted, so it shows as before.
+    pub fn promote_queued_prompt(&mut self) {
+        if self.message_type != "attachment" || self.message.is_some() {
+            return;
+        }
+        let Some(attachment) = self
+            .attachment
+            .as_mut()
+            .filter(|a| is_queued_human_prompt(a))
+        else {
+            return;
+        };
+        let content = attachment["prompt"].take();
+        self.message_type = "user".to_string();
+        self.message = Some(MessageContent {
+            role: "user".to_string(),
+            content,
+            id: None,
+            model: None,
+            stop_reason: None,
+            usage: None,
+        });
+    }
+}
+
+/// A queued command the user typed, with a prompt: text, or content blocks.
+pub(crate) fn is_queued_human_prompt(attachment: &serde_json::Value) -> bool {
+    let str_at = |pointer: &str| attachment.pointer(pointer).and_then(|v| v.as_str());
+    str_at("/type") == Some("queued_command")
+        && str_at("/commandMode") == Some("prompt")
+        && str_at("/origin/kind") == Some("human")
+        && match attachment.get("prompt") {
+            Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+            Some(serde_json::Value::Array(blocks)) => !blocks.is_empty(),
+            _ => false,
+        }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ClaudeMessage {
     pub uuid: String,
+    /// Standalone local execution source, NOT an assistant tool result.
+    #[serde(
+        rename = "sourceExecution",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_execution: Option<serde_json::Value>,
+    /// Codex source identity/kinds/events, never a synthesized display message.
+    #[serde(
+        rename = "codexEvidence",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_json"
+    )]
+    pub codex_evidence: Option<serde_json::Value>,
     #[serde(rename = "parentUuid")]
     pub parent_uuid: Option<String>,
     #[serde(rename = "sessionId")]
@@ -147,6 +232,9 @@ pub struct ClaudeMessage {
     /// Project name (extracted from file path during search)
     #[serde(rename = "projectName", skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
+    /// Opaque project path/URI, qualified by provider (search results).
+    #[serde(rename = "projectPath", skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
     #[serde(rename = "toolUse")]
     pub tool_use: Option<serde_json::Value>,
     #[serde(rename = "toolUseResult")]
@@ -216,12 +304,50 @@ pub struct ClaudeMessage {
     pub provider: Option<String>,
 }
 
+/// Provenance of a user message's raw tool metadata, not a call-status verdict.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolUseResultSource {
+    pub message_uuid: String,
+    pub session_id: String,
+    pub content_index: usize,
+    pub association: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_content_indices: Option<Vec<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unassigned_tool_use_result: Option<serde_json::Value>,
+}
+
+/// A chat-style page of messages (offset 0 = newest).
+///
+/// `total_count`, `next_offset` and the request `offset` share one index
+/// space. For Claude it is classified lines: lines the fast classifier marks
+/// viewer-visible, before tool-result merging. A classified line that fails
+/// the full parse is consumed without producing a message, so a page may
+/// return fewer messages than it consumed (even none) and `total_count` is an
+/// upper bound on loadable messages. `next_offset` always advances past every
+/// consumed line, and `has_more` is `next_offset < total_count`, so walking
+/// pages until `has_more` is false terminates and visits each line once
+/// (#771). Other providers use the post-merge message index space.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessagePage {
+    /// Only supplied for a single indexed Claude transcript. Clients without
+    /// a matching revision continue to reload the full requested window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<MessageRevision>,
     pub messages: Vec<ClaudeMessage>,
     pub total_count: usize,
     pub has_more: bool,
     pub next_offset: usize,
+}
+
+/// Opaque per-index identifiers. No message data or file paths on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageRevision {
+    pub id: String,
+    /// Set only after verifying all previous bytes and a complete last line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appended_to: Option<String>,
 }
 
 #[cfg(test)]
@@ -413,32 +539,9 @@ mod tests {
             timestamp: "2025-06-26T12:00:00Z".to_string(),
             message_type: "user".to_string(),
             content: Some(json!("Hello, Claude!")),
-            project_name: None,
-            tool_use: None,
-            tool_use_result: None,
             is_sidechain: Some(false),
-            usage: None,
             role: Some("user".to_string()),
-            model: None,
-            stop_reason: None,
-            cost_usd: None,
-            duration_ms: None,
-            message_id: None,
-            snapshot: None,
-            is_snapshot_update: None,
-            data: None,
-            tool_use_id: None,
-            parent_tool_use_id: None,
-            operation: None,
-            subtype: None,
-            level: None,
-            hook_count: None,
-            hook_infos: None,
-            stop_reason_system: None,
-            prevented_continuation: None,
-            compact_metadata: None,
-            microcompact_metadata: None,
-            provider: None,
+            ..Default::default()
         };
 
         let serialized = serde_json::to_string(&message).unwrap();
@@ -453,37 +556,10 @@ mod tests {
     fn test_claude_message_with_optional_fields_skipped() {
         let message = ClaudeMessage {
             uuid: "uuid".to_string(),
-            parent_uuid: None,
             session_id: "session".to_string(),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             message_type: "user".to_string(),
-            content: None,
-            project_name: None,
-            tool_use: None,
-            tool_use_result: None,
-            is_sidechain: None,
-            usage: None,
-            role: None,
-            model: None,
-            stop_reason: None,
-            cost_usd: None,
-            duration_ms: None,
-            message_id: None,
-            snapshot: None,
-            is_snapshot_update: None,
-            data: None,
-            tool_use_id: None,
-            parent_tool_use_id: None,
-            operation: None,
-            subtype: None,
-            level: None,
-            hook_count: None,
-            hook_infos: None,
-            stop_reason_system: None,
-            prevented_continuation: None,
-            compact_metadata: None,
-            microcompact_metadata: None,
-            provider: None,
+            ..Default::default()
         };
 
         let serialized = serde_json::to_string(&message).unwrap();
@@ -500,6 +576,7 @@ mod tests {
     #[test]
     fn test_message_page_serialization() {
         let page = MessagePage {
+            revision: None,
             messages: vec![],
             total_count: 100,
             has_more: true,

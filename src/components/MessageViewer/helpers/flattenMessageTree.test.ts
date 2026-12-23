@@ -70,6 +70,19 @@ const renderedUuids = (messages: ClaudeMessage[]): string[] => {
   return uuids;
 };
 
+describe("timestamps omitted by the provider", () => {
+  it.each(["amazonq", "kiro"] as const)("keeps %s replies next to their prompts", (provider) => {
+    const reply = (id: string): ClaudeMessage => ({
+      ...msg(id, 0), provider, type: "assistant", role: "assistant", timestamp: "",
+    });
+    const rows = [
+      msg("later", 2), reply("answer2"), msg("earlier", 1), reply("answer1"),
+    ];
+    expect(renderedUuids(rows)).toEqual(["earlier", "answer1", "later", "answer2"]);
+    expect(rows[1]?.timestamp).toBe("");
+  });
+});
+
 describe("flattenMessageTree on a windowed message set", () => {
   /**
    * The shape a user actually meets: older messages whose parents fell outside

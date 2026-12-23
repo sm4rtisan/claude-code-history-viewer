@@ -1,15 +1,21 @@
 {
   "note": "Feed values checked against the official pricing pages and found to be feed artifacts. The weekly pricing watch lists these separately while the feed still reports the recorded feedValue; if the feed value changes, it is flagged again. Rates are USD per 1M tokens.",
   "entries": [
-    { "model": "gpt-5.6-sol", "field": "input", "feed": "openrouter", "feedValue": 2, "verifiedAt": "2026-10-01", "reason": "OpenRouter shows OpenAI's Batch row; the official standard rate is the $4/$20 promotional price (through 2026-11-21). See openai.md." },
-    { "model": "gpt-5.6-sol", "field": "output", "feed": "openrouter", "feedValue": 10, "verifiedAt": "2026-10-01", "reason": "Batch row (see input)." },
-    { "model": "gpt-5.6-sol", "field": "cacheRead", "feed": "openrouter", "feedValue": 0.2, "verifiedAt": "2026-10-01", "reason": "Batch row (see input)." },
-    { "model": "gpt-5.6-sol", "field": "cacheWrite", "feed": "openrouter", "feedValue": 2.5, "verifiedAt": "2026-10-01", "reason": "Batch row (see input)." },
+    { "model": "gpt-5.6-sol", "field": "input", "feed": "openrouter", "feedValue": 5.5, "verifiedAt": "2026-12-08", "reason": "OpenRouter is a flat 10% above the official Standard rate ($5.00 / $30.00 / cached $0.50 / 30m write $6.25). The pricing page charges a 10% uplift on regional processing (data residency) and FedRAMP endpoints; OpenRouter's figure matches that, but the page lists no $5.50 row. See openai.md." },
+    { "model": "gpt-5.6-sol", "field": "output", "feed": "openrouter", "feedValue": 33, "verifiedAt": "2026-12-08", "reason": "10% above the official rate (see input)." },
+    { "model": "gpt-5.6-sol", "field": "cacheRead", "feed": "openrouter", "feedValue": 0.55, "verifiedAt": "2026-12-08", "reason": "10% above the official rate (see input)." },
+    { "model": "gpt-5.6-sol", "field": "cacheWrite", "feed": "openrouter", "feedValue": 6.875, "verifiedAt": "2026-12-08", "reason": "10% above the official rate (see input)." },
     { "model": "minimax-m2.5", "field": "input", "feed": "openrouter", "feedValue": 0.27, "verifiedAt": "2026-10-01", "reason": "OpenRouter discount; official rate is $0.3/$1.2. See minimax.md." },
-    { "model": "minimax-m2.5", "field": "output", "feed": "openrouter", "feedValue": 1.08, "verifiedAt": "2026-10-01", "reason": "OpenRouter discount (see input)." },
+    { "model": "minimax-m2.5", "field": "cacheRead", "feed": "openrouter", "feedValue": 0.06, "verifiedAt": "2026-11-18", "reason": "The last published official cache-read rate was $0.03 (pricing-paygo, 2026-10-01); $0.06 is M2.7's rate. MiniMax retired M2.5 on 2026-11-18 and removed it from the pricing page. See minimax.md." },
+    { "model": "gemini-3.8-flash", "field": "input", "feed": "openrouter", "feedValue": 0.825, "verifiedAt": "2026-11-18", "reason": "OpenRouter is 10% above the official rate; Google's pricing page lists $0.75 input / $3.75 output / $0.075 cache read through 2026-12-31. See google.md." },
+    { "model": "gemini-3.8-flash", "field": "output", "feed": "openrouter", "feedValue": 4.125, "verifiedAt": "2026-11-18", "reason": "OpenRouter markup (see input)." },
+    { "model": "gemini-3.8-flash", "field": "cacheRead", "feed": "openrouter", "feedValue": 0.0825, "verifiedAt": "2026-11-18", "reason": "OpenRouter markup (see input)." },
     { "model": "minimax-m2.7", "field": "input", "feed": "openrouter", "feedValue": 0.21, "verifiedAt": "2026-10-01", "reason": "OpenRouter discount; official rate is $0.3/$1.2, cache read $0.06. See minimax.md." },
     { "model": "minimax-m2.7", "field": "output", "feed": "openrouter", "feedValue": 0.84, "verifiedAt": "2026-10-01", "reason": "OpenRouter discount (see input)." },
     { "model": "minimax-m2.7", "field": "cacheRead", "feed": "openrouter", "feedValue": 0.042, "verifiedAt": "2026-10-01", "reason": "OpenRouter discount (see input)." },
+    { "model": "minimax-m3.1-flash", "field": "input", "feed": "openrouter", "feedValue": 0.075, "verifiedAt": "2026-11-23", "reason": "OpenRouter's off-peak price (15:00–01:00 UTC); MiniMax's pricing page lists only $0.15 / $0.60 / $0.015 (input / output / cache read) and no off-peak rate. See minimax.md." },
+    { "model": "minimax-m3.1-flash", "field": "output", "feed": "openrouter", "feedValue": 0.3, "verifiedAt": "2026-11-23", "reason": "OpenRouter off-peak price (see input)." },
+    { "model": "minimax-m3.1-flash", "field": "cacheRead", "feed": "openrouter", "feedValue": 0.0075, "verifiedAt": "2026-11-23", "reason": "OpenRouter off-peak price (see input)." },
     { "model": "claude-sonnet-4-5", "field": "contextTiers(>200K)", "feed": "litellm", "feedValue": 6, "verifiedAt": "2026-10-01", "reason": "Not on Anthropic's pricing page; Sonnet 4.5 has a 200k context window. See anthropic.md." },
     { "model": "claude-mythos-preview", "field": "deprecation", "feed": "litellm", "feedValue": "2026-06-09", "verifiedAt": "2026-10-01", "reason": "2026-06-09 is the deprecation date; Anthropic lists the retirement date as 'To be announced'. See anthropic.md." }
   ]

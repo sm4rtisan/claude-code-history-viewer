@@ -1,23 +1,21 @@
+use super::scan_report::ScanReport;
 use super::ProviderInfo;
-use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
-use crate::utils::{
-    build_provider_message, estimate_message_count_from_size, find_line_ranges, par_map_bounded,
-    search_json_value_case_insensitive, search_result_priority,
-};
+use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
+use crate::utils::{build_provider_message, estimate_message_count_from_size, par_map_bounded};
 use chrono::{DateTime, Utc};
-use memchr::{memchr2_iter, memchr_iter, memmem};
+use memchr::{memchr_iter, memmem};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
-use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::path::PathBuf;
 use walkdir::WalkDir;
 
-use crate::commands::session::{apply_search_filters, NativeRenameResult};
+use crate::commands::session::NativeRenameResult;
 
 const STATE_DB_FILENAME: &str = "state_5.sqlite";
 
@@ -88,6 +86,14 @@ pub(crate) fn is_rollout_jsonl(path: &Path) -> bool {
         })
 }
 
+// Lowercase only, as in `is_rollout_jsonl`.
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn is_compressed_rollout(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
 /// Discovery filter for session walkers: accepts every rollout
 /// [`is_rollout_jsonl`] does, but skips a compressed `.jsonl.zst` whose plain
 /// `.jsonl` twin exists — Codex materializes the plain file for appends, so
@@ -97,11 +103,7 @@ pub(crate) fn is_discoverable_rollout(path: &Path) -> bool {
     if !is_rollout_jsonl(path) {
         return false;
     }
-    let is_compressed = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".jsonl.zst"));
-    if is_compressed {
+    if is_compressed_rollout(path) {
         // "rollout-….jsonl.zst" → "rollout-….jsonl"
         let plain = path.with_extension("");
         if plain.exists() {
@@ -111,38 +113,36 @@ pub(crate) fn is_discoverable_rollout(path: &Path) -> bool {
     true
 }
 
-/// Rollout file contents as a linear byte buffer: an mmap for plain `.jsonl`,
-/// a decompressed buffer for `.jsonl.zst` (Codex compresses old rollouts).
-enum RolloutBytes {
-    Mapped(Mmap),
-    Owned(Vec<u8>),
-}
+/// Every whole-file rollout load, for tests that bound how often it happens.
+#[cfg(test)]
+pub(crate) static FULL_READS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-impl std::ops::Deref for RolloutBytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            RolloutBytes::Mapped(mmap) => mmap,
-            RolloutBytes::Owned(bytes) => bytes,
+/// Every prefix lookup, for the same purpose (plain or compressed).
+#[cfg(test)]
+pub(crate) static STREAMED_READS: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Keep the same source-line numbers as `find_line_ranges`: skip empty LF
+/// records, count malformed records, preserve a final unterminated record.
+fn read_all_rollout_lines(
+    path: &Path,
+    file: &fs::File,
+    limit: Option<u64>,
+    mut visit: impl FnMut(usize, &[u8]),
+) -> Result<(), String> {
+    #[cfg(test)]
+    FULL_READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(path.to_path_buf());
+    let mut index = 0;
+    visit_open_lines(path, file, limit, |line| {
+        if !line.is_empty() {
+            visit(index, line);
+            index += 1;
         }
-    }
-}
-
-#[allow(unsafe_code)] // Required for mmap performance optimization
-fn read_rollout_bytes(path: &Path) -> Result<RolloutBytes, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let is_compressed = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".jsonl.zst"));
-    if is_compressed {
-        return zstd::decode_all(std::io::BufReader::new(file))
-            .map(RolloutBytes::Owned)
-            .map_err(|e| format!("Failed to decompress rollout: {e}"));
-    }
-    // SAFETY: File is read-only and we only read from the mapping
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
-    Ok(RolloutBytes::Mapped(mmap))
+        true
+    })
 }
 
 /// Return true when `session_path` is a Codex rollout JSONL inside the active
@@ -190,6 +190,7 @@ fn validate_session_path(session_path: &Path, raw_session_path: &str) -> Result<
 /// Session metadata extracted from rollout files. `pub(crate)` so providers
 /// that share the Codex rollout format (e.g. Open Interpreter) can reuse the
 /// extractors below.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SessionInfo {
     pub(crate) session_id: String,
     pub(crate) cwd: Option<String>,
@@ -213,91 +214,80 @@ pub(crate) struct ProjectScanInfo {
 
 /// Scan Codex projects from a specific base path.
 pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, String> {
+    scan_projects_from_path_reporting(base_path, &ScanReport::default())
+}
+
+/// [`scan_projects_from_path`], recording in `report` the session
+/// directories and rollouts it could not read.
+fn scan_projects_from_path_reporting(
+    base_path: &str,
+    report: &ScanReport,
+) -> Result<Vec<ClaudeProject>, String> {
     crate::utils::require_absolute_path(base_path, "Codex base path")?;
     let base = Path::new(base_path);
 
-    let sessions_dir = base.join("sessions");
-    let archived_sessions_dir = base.join("archived_sessions");
-
-    let session_dirs: Vec<PathBuf> = [sessions_dir, archived_sessions_dir]
-        .into_iter()
-        .filter(|path| {
-            std::fs::symlink_metadata(path)
-                .map(|m| m.file_type().is_dir())
-                .unwrap_or(false)
-        })
-        .collect();
-
-    if session_dirs.is_empty() {
-        return Ok(vec![]);
-    }
-
-    // Group sessions by cwd
-    let mut project_map: HashMap<String, Vec<ProjectScanInfo>> = HashMap::new();
-
-    for session_dir in session_dirs {
-        for entry in WalkDir::new(session_dir)
-            .min_depth(1)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-            .filter(|e| is_discoverable_rollout(e.path()))
-        {
-            let rollout_path = entry.path();
-
-            if let Ok(info) = extract_project_scan_info(rollout_path) {
-                let cwd = info.cwd.clone().unwrap_or_else(|| "unknown".to_string());
-                project_map.entry(cwd).or_default().push(info);
-            }
+    let session_dirs = [base.join("sessions"), base.join("archived_sessions")];
+    let rollouts = discover_rollouts(&session_dirs, report);
+    // Opening a large history dominates cold startup. Bound concurrent reads,
+    // retain the same discovery and error rules as the session list, and
+    // never parse full transcripts just to enumerate projects.
+    let infos = par_map_bounded(rollouts, |path| {
+        report.read(&path, extract_project_scan_info(&path))
+    });
+    let mut by_cwd = HashMap::new();
+    for info in infos.into_iter().flatten() {
+        let cwd = info.cwd.unwrap_or_else(|| "unknown".to_string());
+        let project = by_cwd.entry(cwd).or_insert_with_key(|cwd| ClaudeProject {
+            name: Path::new(cwd)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| cwd.clone()),
+            path: format!("codex://{cwd}"),
+            actual_path: cwd.clone(),
+            session_count: 0,
+            message_count: 0,
+            last_modified: String::new(),
+            git_info: None,
+            provider: Some("codex".to_string()),
+            storage_type: None,
+            custom_directory_label: None,
+        });
+        project.session_count += 1;
+        project.message_count += info.message_count;
+        if info.last_modified > project.last_modified {
+            project.last_modified = info.last_modified;
         }
     }
-
-    let mut projects: Vec<ClaudeProject> = project_map
-        .into_iter()
-        .map(|(cwd, sessions)| {
-            let name = Path::new(&cwd)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| cwd.clone());
-
-            let session_count = sessions.len();
-            let message_count: usize = sessions.iter().map(|s| s.message_count).sum();
-            let last_modified = sessions
-                .iter()
-                .map(|s| s.last_modified.as_str())
-                .max()
-                .unwrap_or("")
-                .to_string();
-
-            ClaudeProject {
-                name,
-                path: format!("codex://{cwd}"),
-                actual_path: cwd,
-                session_count,
-                message_count,
-                last_modified,
-                git_info: None,
-                provider: Some("codex".to_string()),
-                storage_type: None,
-                custom_directory_label: None,
-            }
-        })
-        .collect();
-
+    let mut projects: Vec<_> = by_cwd.into_values().collect();
     projects.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
     Ok(projects)
 }
 
 /// Scan Codex projects from the default location.
 pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
+    scan_projects_reporting(&ScanReport::default())
+}
+
+/// [`scan_projects`], recording in `report` what it could not read.
+pub(crate) fn scan_projects_reporting(report: &ScanReport) -> Result<Vec<ClaudeProject>, String> {
     let base = get_base_path().ok_or("Codex base path not found")?;
-    scan_projects_from_path(&base)
+    scan_projects_from_path_reporting(&base, report)
 }
 
 /// Load sessions for a Codex project (filtered by cwd)
 pub fn load_sessions(
     project_path: &str,
     _exclude_sidechain: bool,
+) -> Result<Vec<ClaudeSession>, String> {
+    load_sessions_reporting(project_path, &ScanReport::default())
+}
+
+/// [`load_sessions`], recording in `report` the session directories and
+/// rollouts it could not read: a rollout that cannot be read may belong to
+/// the project.
+pub(crate) fn load_sessions_reporting(
+    project_path: &str,
+    report: &ScanReport,
 ) -> Result<Vec<ClaudeSession>, String> {
     let session_dirs = get_existing_session_dirs()?;
     let title_index = get_base_path()
@@ -313,59 +303,155 @@ pub fn load_sessions(
         .strip_prefix("codex://")
         .unwrap_or(project_path);
 
-    let rollout_paths: Vec<PathBuf> = session_dirs
+    let mut sessions: Vec<ClaudeSession> = discover_rollouts(&session_dirs, report)
+        .par_iter()
+        .filter_map(|rollout_path| {
+            if !cwd_lookup_allows(rollout_path, target_cwd) {
+                return None;
+            }
+
+            let info = report.read(rollout_path, extract_session_info(rollout_path))?;
+            if info.cwd.as_deref().unwrap_or("unknown") != target_cwd {
+                return None;
+            }
+
+            Some(to_claude_session(info, target_cwd, &title_index))
+        })
+        .collect();
+
+    sort_newest_first(&mut sessions);
+    Ok(sessions)
+}
+
+/// Every project's sessions from a single pass over the rollouts, keyed by
+/// cwd; each list holds what [`load_sessions`] returns for that project. For
+/// callers that need all projects: calling [`load_sessions`] for each one
+/// rescans every rollout once per project.
+#[cfg(test)]
+pub(crate) fn load_sessions_by_cwd() -> Result<HashMap<String, Vec<ClaudeSession>>, String> {
+    load_sessions_by_cwd_reporting(&ScanReport::default())
+}
+
+pub(crate) fn load_sessions_by_cwd_reporting(
+    report: &ScanReport,
+) -> Result<HashMap<String, Vec<ClaudeSession>>, String> {
+    let session_dirs = get_existing_session_dirs()?;
+    let title_index = get_base_path()
+        .map(|base_path| load_native_title_index(&base_path))
+        .unwrap_or_default();
+
+    let sessions: Vec<(String, ClaudeSession)> = discover_rollouts(&session_dirs, report)
+        .par_iter()
+        .filter_map(|rollout_path| {
+            let info = report.read(rollout_path, extract_session_info(rollout_path))?;
+            let cwd = info.cwd.clone().unwrap_or_else(|| "unknown".to_string());
+            if !cwd_lookup_allows(rollout_path, &cwd) {
+                return None;
+            }
+            let session = to_claude_session(info, &cwd, &title_index);
+            Some((cwd, session))
+        })
+        .collect();
+
+    let mut by_cwd: HashMap<String, Vec<ClaudeSession>> = HashMap::new();
+    for (cwd, session) in sessions {
+        by_cwd.entry(cwd).or_default().push(session);
+    }
+    for sessions in by_cwd.values_mut() {
+        sort_newest_first(sessions);
+    }
+    Ok(by_cwd)
+}
+
+/// Whether the cwd lookup lets `rollout_path` be listed under `cwd`. The
+/// lookup takes the first `session_meta` that carries a cwd, while the full
+/// parse reads only the first `session_meta`. Both session loaders ask this, so
+/// they agree on which project a rollout belongs to. A failed lookup does not
+/// exclude: the full parse reports the damage.
+///
+/// Real records: in 2,462 rollouts (`cli_version` 0.98.0 to 0.171.0-alpha.13.2)
+/// every first `session_meta` carried a cwd, 426 files had more than one
+/// `session_meta`, and none had no `session_meta`. So the two never disagreed
+/// there.
+pub(crate) fn cwd_lookup_allows(rollout_path: &Path, cwd: &str) -> bool {
+    !matches!(extract_session_cwd(rollout_path), Ok(Some(found)) if found != cwd)
+}
+
+/// Resolve each real root once for a complete stats scan. As in
+/// `discover_rollouts`, do not follow a link at the session directory.
+pub(crate) fn stats_roots() -> Vec<PathBuf> {
+    get_existing_session_dirs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|dir| fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()))
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect()
+}
+
+pub(crate) fn discover_rollouts(session_dirs: &[PathBuf], report: &ScanReport) -> Vec<PathBuf> {
+    session_dirs
         .iter()
+        .filter(|path| {
+            report
+                .symlink_metadata(path)
+                .is_some_and(|metadata| metadata.file_type().is_dir())
+        })
         .flat_map(|session_dir| {
-            WalkDir::new(session_dir)
-                .min_depth(1)
-                .into_iter()
-                .filter_map(Result::ok)
+            report
+                .walk(WalkDir::new(session_dir).min_depth(1))
                 .filter(|e| e.file_type().is_file())
                 .filter(|e| is_discoverable_rollout(e.path()))
                 .map(walkdir::DirEntry::into_path)
         })
-        .collect();
+        .collect()
+}
 
-    let mut sessions: Vec<ClaudeSession> = rollout_paths
-        .par_iter()
-        .filter_map(|rollout_path| {
-            match extract_session_cwd(rollout_path) {
-                Ok(Some(session_cwd)) if session_cwd != target_cwd => return None,
-                Ok(_) | Err(_) => {}
-            }
+fn to_claude_session(
+    info: SessionInfo,
+    cwd: &str,
+    title_index: &HashMap<String, String>,
+) -> ClaudeSession {
+    let native_title = title_index.get(&info.session_id);
+    ClaudeSession {
+        session_id: info.file_path.clone(),
+        actual_session_id: info.session_id,
+        file_path: info.file_path,
+        project_name: Path::new(cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        message_count: info.message_count,
+        first_message_time: info.first_message_time,
+        last_message_time: info.last_message_time,
+        last_modified: info.last_modified,
+        has_tool_use: info.has_tool_use,
+        has_errors: false,
+        summary: native_title.cloned().or(info.summary),
+        is_renamed: native_title.is_some(),
+        provider: Some("codex".to_string()),
+        storage_type: None,
+        entrypoint: None,
+    }
+}
 
-            let info = extract_session_info(rollout_path).ok()?;
-            let native_title = title_index.get(&info.session_id);
-            let session_cwd = info.cwd.as_deref().unwrap_or("unknown");
-            if session_cwd != target_cwd {
-                return None;
-            }
-
-            Some(ClaudeSession {
-                session_id: info.file_path.clone(),
-                actual_session_id: info.session_id,
-                file_path: info.file_path,
-                project_name: Path::new(target_cwd)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                message_count: info.message_count,
-                first_message_time: info.first_message_time,
-                last_message_time: info.last_message_time,
-                last_modified: info.last_modified,
-                has_tool_use: info.has_tool_use,
-                has_errors: false,
-                summary: native_title.cloned().or(info.summary),
-                is_renamed: native_title.is_some(),
-                provider: Some("codex".to_string()),
-                storage_type: None,
-                entrypoint: None,
-            })
-        })
-        .collect();
-
+fn sort_newest_first(sessions: &mut [ClaudeSession]) {
     sessions.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
-    Ok(sessions)
+}
+
+mod decode;
+mod evidence;
+mod global_search;
+pub(crate) mod window;
+pub(crate) use decode::visit_search_messages;
+pub use global_search::search;
+pub(super) use global_search::{rollout_content_matches, RolloutQuery, SEARCH_BATCH};
+
+pub(crate) fn search_rollout_path(session_path: &str) -> Result<PathBuf, String> {
+    let path = validate_session_path(Path::new(session_path), session_path)?;
+    if path.extension().and_then(|s| s.to_str()) != Some("jsonl") && !is_compressed_rollout(&path) {
+        return Err("Expected a Codex rollout".into());
+    }
+    Ok(path)
 }
 
 /// Load all messages from a Codex rollout file
@@ -382,352 +468,67 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 /// base-path/scheme concerns so providers sharing the identical rollout format
 /// (e.g. Open Interpreter) can validate against their own root, call this, and
 /// re-tag the provider on the result.
-#[allow(unsafe_code)] // Required for mmap performance optimization
 pub(crate) fn parse_rollout_file(canonical_path: &Path) -> Result<Vec<ClaudeMessage>, String> {
-    let mmap = read_rollout_bytes(canonical_path)?;
-    let ranges = find_line_ranges(&mmap);
-
-    let mut messages = Vec::new();
-    // Filename-derived fallback id; the first session_meta overrides it
-    // (meta-less rollouts keep it — issue #451 follow-up).
-    let mut session_id = session_id_from_rollout_filename(canonical_path).unwrap_or_default();
-    let mut meta_seen = false;
-    let mut current_model: Option<String> = None;
-    let mut prev_input_tokens: u32 = 0;
-    let mut prev_output_tokens: u32 = 0;
-    let mut prev_cached_tokens: u32 = 0;
-    let mut msg_counter = 0u64;
-
-    for &(start, end) in &ranges {
-        let line = &mmap[start..end];
-        let mut buf = line.to_vec();
-        let val: Value = match simd_json::from_slice(&mut buf) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let line_timestamp = val
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let line_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
-
-        match line_type {
-            // First session_meta only — later ones are history replayed by
-            // `codex fork` and must not re-tag messages with the source's id.
-            "session_meta" if !meta_seen => {
-                meta_seen = true;
-                if let Some(payload) = val.get("payload") {
-                    session_id = payload
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                }
-            }
-            "turn_context" => {
-                if let Some(payload) = val.get("payload") {
-                    if let Some(m) = payload.get("model").and_then(|v| v.as_str()) {
-                        current_model = Some(m.to_string());
-                    }
-                }
-            }
-            "response_item" => {
-                if let Some(payload) = val.get("payload") {
-                    if let Some(msg) = convert_codex_item(
-                        payload,
-                        &session_id,
-                        current_model.as_ref(),
-                        &line_timestamp,
-                        &mut msg_counter,
-                    ) {
-                        if try_merge_tool_result_into_previous(&mut messages, &msg) {
-                            continue;
-                        }
-                        messages.push(msg);
-                    }
-                }
-            }
-            "event_msg" => {
-                if let Some(payload) = val.get("payload") {
-                    let event_type = payload.get("type").and_then(|t| t.as_str()).unwrap_or("");
-
-                    // Skip events that duplicate response_item messages.
-                    // Codex logs user/assistant text in both response_item (type=message)
-                    // and event_msg (type=user_message / agent_message) — only keep
-                    // the response_item version to avoid showing every message twice.
-                    if event_type == "user_message" || event_type == "agent_message" {
-                        continue;
-                    }
-
-                    if event_type == "token_count" {
-                        let usage_totals = extract_token_totals(payload)
-                            .or_else(|| extract_last_token_usage(payload));
-                        let Some((input, output, cached)) = usage_totals else {
-                            continue;
-                        };
-
-                        let (delta_input, delta_output, delta_cached) =
-                            if prev_input_tokens == 0 && prev_output_tokens == 0 {
-                                (input, output, cached)
-                            } else {
-                                (
-                                    input.saturating_sub(prev_input_tokens),
-                                    output.saturating_sub(prev_output_tokens),
-                                    cached.saturating_sub(prev_cached_tokens),
-                                )
-                            };
-                        prev_input_tokens = input;
-                        prev_output_tokens = output;
-                        prev_cached_tokens = cached;
-
-                        // Separate non-cached input from cached input for correct billing.
-                        // OpenAI's input_tokens includes cached_input_tokens as a subset,
-                        // but they are billed at different rates (cached gets 90% discount).
-                        let non_cached_input = delta_input.saturating_sub(delta_cached);
-
-                        // Apply to last assistant message without usage
-                        if let Some(last_msg) = messages.last_mut() {
-                            if last_msg.message_type == "assistant" && last_msg.usage.is_none() {
-                                let service_tier = payload
-                                    .get("service_tier")
-                                    .or_else(|| payload.get("serviceTier"))
-                                    .or_else(|| {
-                                        payload
-                                            .get("usage")
-                                            .and_then(|usage| usage.get("service_tier"))
-                                    })
-                                    .and_then(|value| value.as_str())
-                                    .map(str::to_string);
-                                last_msg.usage = Some(TokenUsage {
-                                    input_tokens: Some(non_cached_input),
-                                    output_tokens: Some(delta_output),
-                                    cache_creation_input_tokens: None,
-                                    cache_read_input_tokens: Some(delta_cached),
-                                    reasoning_tokens: None,
-                                    service_tier,
-                                    ..Default::default()
-                                });
-                            }
-                        }
-                    } else if let Some(msg) =
-                        convert_codex_event(payload, &session_id, &line_timestamp, &mut msg_counter)
-                    {
-                        messages.push(msg);
-                    }
-                }
-            }
-            "compacted" => {
-                if let Some(payload) = val.get("payload") {
-                    let msg = convert_codex_compacted(
-                        payload,
-                        &session_id,
-                        &line_timestamp,
-                        &mut msg_counter,
-                    );
-                    messages.push(msg);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    Ok(messages)
+    let source = crate::commands::stats::session_files::HistorySnapshot::open(
+        canonical_path.to_owned(),
+        false,
+    )?;
+    collect_rollout::<false>(&source).map(|(_, messages)| messages)
 }
 
-fn project_name_for_rollout(rollout_path: &Path) -> Option<String> {
-    let cwd = extract_session_cwd(rollout_path).ok().flatten()?;
-    Path::new(&cwd)
+/// Aggregate-only messages. Preserve row ownership, tool and usage data,
+/// without loading display text, images or source evidence into the result.
+pub(crate) fn parse_rollout_stats(
+    source: &crate::commands::stats::session_files::HistorySnapshot,
+) -> Result<(Option<String>, Vec<ClaudeMessage>), String> {
+    collect_rollout::<true>(source)
+}
+
+fn collect_rollout<const STATS_ONLY: bool>(
+    source: &crate::commands::stats::session_files::HistorySnapshot,
+) -> Result<(Option<String>, Vec<ClaudeMessage>), String> {
+    let mut decoder = decode::Decoder::new(&source.path);
+    let mut out = decode::Collector::<STATS_ONLY>::default();
+    read_all_rollout_lines(&source.path, &source.file, source.limit(), |slot, bytes| {
+        decoder.accept(
+            decode::Source {
+                slot,
+                start: 0,
+                bytes,
+            },
+            &mut out,
+        );
+    })?;
+    if STATS_ONLY
+        && out
+            .replayed_cwd
+            .as_deref()
+            .is_some_and(|cwd| cwd != out.cwd.as_deref().unwrap_or("unknown"))
+    {
+        // Same rejection as cwd_lookup_allows when the summary and the
+        // prefix filter disagree. Never transfer a fork to the source cwd.
+        return Err("Inconsistent Codex rollout owner".into());
+    }
+    Ok((out.cwd, out.messages))
+}
+
+/// Resolve a single session without enumerating other projects. A missing
+/// file (including a watcher deletion) has no reliably attributable project.
+pub(crate) fn session_project(session_path: &str) -> Option<(String, String)> {
+    let path = validate_session_path(Path::new(session_path), session_path).ok()?;
+    if !is_rollout_jsonl(&path) || !path.is_file() {
+        return None;
+    }
+    Some(project_identity(extract_session_cwd(&path).ok()?))
+}
+
+fn project_identity(cwd: Option<String>) -> (String, String) {
+    let cwd = cwd.unwrap_or_else(|| "unknown".to_string());
+    let name = Path::new(&cwd)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
-        .or_else(|| (!cwd.is_empty()).then_some(cwd))
-}
-
-fn bytes_contain_query_case_insensitive(haystack: &[u8], query: &[u8]) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    if haystack.len() < query.len() {
-        return false;
-    }
-
-    let first_lower = query[0].to_ascii_lowercase();
-    let first_upper = query[0].to_ascii_uppercase();
-    let matches_at = |start: usize| {
-        haystack
-            .get(start..start + query.len())
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(query))
-    };
-
-    if first_lower == first_upper {
-        memchr_iter(first_lower, haystack).any(matches_at)
-    } else {
-        memchr2_iter(first_lower, first_upper, haystack).any(matches_at)
-    }
-}
-
-fn rollout_might_contain_query(rollout_path: &Path, query_lower: &str) -> bool {
-    let Ok(bytes) = read_rollout_bytes(rollout_path) else {
-        return false;
-    };
-
-    for &(start, end) in &find_line_ranges(&bytes) {
-        let line = &bytes[start..end];
-        let raw_match = if query_lower.is_ascii() {
-            bytes_contain_query_case_insensitive(line, query_lower.as_bytes())
-        } else {
-            String::from_utf8_lossy(line)
-                .to_lowercase()
-                .contains(query_lower)
-        };
-        // A JSON escape can hide a decoded match from the raw byte scan, for
-        // example `\u0077allpaper`. Parse escaped lines before rejecting them.
-        if !raw_match && !line.contains(&b'\\') {
-            continue;
-        }
-
-        let mut buf = line.to_vec();
-        let Ok(value) = simd_json::from_slice::<Value>(&mut buf) else {
-            continue;
-        };
-        let line_type = value.get("type").and_then(Value::as_str).unwrap_or("");
-        let Some(payload) = value.get("payload") else {
-            continue;
-        };
-
-        let searchable = match line_type {
-            "response_item" => {
-                let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
-                if payload_type == "message" {
-                    let role = payload
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .unwrap_or("user");
-                    if role != "user" && role != "assistant" {
-                        continue;
-                    }
-                }
-                search_json_value_case_insensitive(payload, query_lower)
-            }
-            "event_msg" => {
-                let event_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
-                event_type != "user_message"
-                    && event_type != "agent_message"
-                    && search_json_value_case_insensitive(payload, query_lower)
-            }
-            "compacted" => "conversation compacted".contains(query_lower),
-            _ => false,
-        };
-        if searchable {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn is_searchable_codex_result(message: &ClaudeMessage) -> bool {
-    !matches!(message.role.as_deref(), Some("developer" | "system"))
-}
-
-fn compare_search_timestamps_desc(a: &ClaudeMessage, b: &ClaudeMessage) -> Ordering {
-    match (
-        DateTime::parse_from_rfc3339(&a.timestamp),
-        DateTime::parse_from_rfc3339(&b.timestamp),
-    ) {
-        (Ok(a_ts), Ok(b_ts)) => b_ts.cmp(&a_ts),
-        (Ok(_), Err(_)) => Ordering::Less,
-        (Err(_), Ok(_)) => Ordering::Greater,
-        (Err(_), Err(_)) => b.timestamp.cmp(&a.timestamp),
-    }
-}
-
-fn retain_newest_search_results(results: &mut Vec<ClaudeMessage>, limit: usize) {
-    if results.len() > limit {
-        results.sort_unstable_by(compare_search_timestamps_desc);
-        results.truncate(limit);
-    }
-}
-
-/// Search Codex sessions for a query string.
-///
-/// Filters are applied before the result cap, and displayable conversation
-/// text is kept ahead of tool-only matches so verbose tool transcripts cannot
-/// crowd the user's prompt or the assistant's reply out of global search.
-pub fn search(query: &str, limit: usize, filters: &Value) -> Result<Vec<ClaudeMessage>, String> {
-    let session_dirs = get_existing_session_dirs()?;
-
-    if session_dirs.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let query_lower = query.to_lowercase();
-    let mut ranked_results: [Vec<ClaudeMessage>; 4] = std::array::from_fn(|_| Vec::new());
-    let rollout_paths: Vec<PathBuf> = session_dirs
-        .into_iter()
-        .flat_map(|session_dir| {
-            WalkDir::new(session_dir)
-                .min_depth(1)
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().is_file())
-                .filter(|entry| is_discoverable_rollout(entry.path()))
-                .map(walkdir::DirEntry::into_path)
-        })
-        .collect();
-
-    let candidate_paths: Vec<PathBuf> = par_map_bounded(rollout_paths, |rollout_path| {
-        rollout_might_contain_query(&rollout_path, &query_lower).then_some(rollout_path)
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-
-    let matches_by_file = par_map_bounded(candidate_paths, |rollout_path| {
-        let Ok(messages) = load_messages(&rollout_path.to_string_lossy()) else {
-            return Vec::new();
-        };
-        let mut file_results: Vec<ClaudeMessage> = messages
-            .into_iter()
-            .filter(|msg| {
-                is_searchable_codex_result(msg)
-                    && msg.content.as_ref().is_some_and(|content| {
-                        search_json_value_case_insensitive(content, &query_lower)
-                    })
-            })
-            .collect();
-
-        if !file_results.is_empty() {
-            let project_name = project_name_for_rollout(&rollout_path);
-            for msg in &mut file_results {
-                msg.project_name.clone_from(&project_name);
-            }
-        }
-        apply_search_filters(file_results, filters)
-    });
-
-    for file_results in matches_by_file {
-        for msg in file_results {
-            let priority = search_result_priority(&msg, &query_lower);
-            ranked_results[priority].push(msg);
-        }
-        for bucket in &mut ranked_results {
-            retain_newest_search_results(bucket, limit);
-        }
-    }
-
-    let mut results = Vec::new();
-    for mut bucket in ranked_results {
-        bucket.sort_unstable_by(compare_search_timestamps_desc);
-        bucket.truncate(limit.saturating_sub(results.len()));
-        results.extend(bucket);
-        if results.len() == limit {
-            break;
-        }
-    }
-
-    Ok(results)
+        .unwrap_or_else(|| cwd.clone());
+    (name, format!("codex://{cwd}"))
 }
 
 /// Rename a Codex CLI session by updating its native thread title in
@@ -896,22 +697,11 @@ fn has_json_string_field_value(line: &[u8], key: &[u8], value: &[u8]) -> bool {
 
 fn for_each_jsonl_line(data: &[u8], mut visit: impl FnMut(&[u8]) -> bool) {
     let mut start = 0;
-    for end in memchr_iter(b'\n', data) {
-        let line_end = if end > start && data[end - 1] == b'\r' {
-            end - 1
-        } else {
-            end
-        };
-        if !visit(&data[start..line_end]) {
+    for end in memchr_iter(b'\n', data).chain([data.len()]) {
+        if !visit(&data[start..end]) {
             return;
         }
         start = end + 1;
-    }
-
-    if start < data.len() {
-        let line = &data[start..];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        visit(line);
     }
 }
 
@@ -969,9 +759,8 @@ pub(crate) fn session_id_from_rollout_filename(path: &Path) -> Option<String> {
     is_uuid.then(|| tail.to_string())
 }
 
-fn file_modified_rfc3339(path: &Path) -> String {
-    fs::metadata(path)
-        .ok()
+fn file_modified_rfc3339(metadata: Option<&fs::Metadata>) -> String {
+    metadata
         .and_then(|m| m.modified().ok())
         .map(|t| {
             let dt: DateTime<Utc> = t.into();
@@ -980,19 +769,27 @@ fn file_modified_rfc3339(path: &Path) -> String {
         .unwrap_or_else(|| Utc::now().to_rfc3339())
 }
 
-fn estimate_rollout_message_count(path: &Path) -> usize {
-    fs::metadata(path)
-        .map(|metadata| estimate_message_count_from_size(metadata.len()))
-        .unwrap_or(0)
+pub(crate) fn extract_session_cwd(rollout_path: &Path) -> Result<Option<String>, String> {
+    // Discovery and each sidebar page ask the same question for every
+    // rollout. Keep the prefix lookup separate from the full summary:
+    // a fork can carry several session_meta records, some without a cwd.
+    super::summary_cache::try_read(
+        "codex-cwd",
+        rollout_path,
+        || super::message_source::Version::file(rollout_path),
+        || read_session_cwd(rollout_path),
+    )
 }
 
-#[allow(unsafe_code)] // Required for mmap performance optimization
-pub(crate) fn extract_session_cwd(rollout_path: &Path) -> Result<Option<String>, String> {
-    let mmap = read_rollout_bytes(rollout_path)?;
-
+fn read_session_cwd(rollout_path: &Path) -> Result<Option<String>, String> {
+    #[cfg(test)]
+    STREAMED_READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(rollout_path.to_path_buf());
     let mut cwd = None;
     let mut turn_context_cwd = None;
-    for_each_jsonl_line(&mmap, |line| {
+    visit_rollout_lines(rollout_path, |line| {
         if let Some(found) = parse_session_meta_cwd(line) {
             cwd = Some(found);
             return false;
@@ -1004,18 +801,61 @@ pub(crate) fn extract_session_cwd(rollout_path: &Path) -> Result<Option<String>,
             turn_context_cwd = Some(found);
         }
         true
-    });
+    })?;
 
     Ok(cwd.or(turn_context_cwd))
 }
 
+/// Feed a rollout's lines to `visit` until it returns `false`. A compressed
+/// rollout is decompressed only about as far as the lines asked for.
+fn visit_rollout_lines(path: &Path, visit: impl FnMut(&[u8]) -> bool) -> Result<(), String> {
+    let file = crate::commands::stats::session_files::open_history_file(path)
+        .map_err(|e| e.to_string())?;
+    visit_open_lines(path, &file, None, visit)
+}
+
+#[allow(unsafe_code)]
+fn visit_open_lines(
+    path: &Path,
+    file: &fs::File,
+    limit: Option<u64>,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> Result<(), String> {
+    if !is_compressed_rollout(path) {
+        // SAFETY: read-only mapping of a regular append-only transcript.
+        let data = unsafe { Mmap::map(file) }.map_err(|e| e.to_string())?;
+        let data = crate::commands::stats::session_files::snapshot_slice(&data, limit)?;
+        for_each_jsonl_line(data, visit);
+        return Ok(());
+    }
+
+    let failed = |e: std::io::Error| format!("Failed to decompress rollout: {e}");
+    let bounded = file.take(limit.unwrap_or(u64::MAX));
+    let mut reader = BufReader::new(zstd::stream::read::Decoder::new(bounded).map_err(failed)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(failed)? == 0 {
+            return Ok(());
+        }
+        let content = line.strip_suffix(b"\n").unwrap_or(&line);
+        if !visit(content) {
+            return Ok(());
+        }
+    }
+}
+
 pub(crate) fn extract_project_scan_info(rollout_path: &Path) -> Result<ProjectScanInfo, String> {
+    let cwd = extract_session_cwd(rollout_path)?;
+    let metadata = fs::metadata(rollout_path).ok();
     Ok(ProjectScanInfo {
-        cwd: extract_session_cwd(rollout_path)?,
+        cwd,
         // Project list scans stay lightweight; session-level message counts
         // are still computed exactly when the project is opened.
-        message_count: estimate_rollout_message_count(rollout_path),
-        last_modified: file_modified_rfc3339(rollout_path),
+        message_count: metadata
+            .as_ref()
+            .map_or(0, |m| estimate_message_count_from_size(m.len())),
+        last_modified: file_modified_rfc3339(metadata.as_ref()),
     })
 }
 
@@ -1080,11 +920,16 @@ fn load_native_title_index(base_path: &str) -> HashMap<String, String> {
         .collect()
 }
 
-#[allow(unsafe_code)] // Required for mmap performance optimization
 pub(crate) fn extract_session_info(rollout_path: &Path) -> Result<SessionInfo, String> {
-    let mmap = read_rollout_bytes(rollout_path)?;
-    let ranges = find_line_ranges(&mmap);
+    super::summary_cache::try_read(
+        "codex",
+        rollout_path,
+        || super::message_source::Version::file(rollout_path),
+        || read_session_info(rollout_path),
+    )
+}
 
+fn read_session_info(rollout_path: &Path) -> Result<SessionInfo, String> {
     let mut session_id = String::new();
     let mut meta_seen = false;
     let mut cwd = None;
@@ -1096,12 +941,15 @@ pub(crate) fn extract_session_info(rollout_path: &Path) -> Result<SessionInfo, S
     let mut has_tool_use = false;
     let mut summary = None;
 
-    for &(start, end) in &ranges {
-        let line = &mmap[start..end];
-        let mut buf = line.to_vec();
+    let mut buf = Vec::new();
+    let file = crate::commands::stats::session_files::open_history_file(rollout_path)
+        .map_err(|e| e.to_string())?;
+    read_all_rollout_lines(rollout_path, &file, None, |_, line| {
+        buf.clear();
+        buf.extend_from_slice(line);
         let val: Value = match simd_json::from_slice(&mut buf) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => return,
         };
 
         let line_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -1192,10 +1040,10 @@ pub(crate) fn extract_session_info(rollout_path: &Path) -> Result<SessionInfo, S
             }
             _ => {}
         }
-    }
+    })?;
 
     let last_modified = if last_time.is_empty() {
-        file_modified_rfc3339(rollout_path)
+        file_modified_rfc3339(fs::metadata(rollout_path).ok().as_ref())
     } else {
         last_time.clone()
     };
@@ -1252,12 +1100,41 @@ fn is_codex_auto_injected_user_text(text: &str) -> bool {
     trimmed.starts_with("<environment_context>")
 }
 
+#[cfg(test)]
 fn convert_codex_item(
     item: &Value,
     session_id: &str,
     model: Option<&String>,
     line_timestamp: &str,
     counter: &mut u64,
+) -> Option<ClaudeMessage> {
+    convert_codex_item_with_tool(
+        item,
+        None,
+        session_id,
+        model,
+        line_timestamp,
+        counter,
+        decode::Projection::Full,
+    )
+}
+
+fn message_kind(role: &str) -> &'static str {
+    match role {
+        "user" => "user",
+        "developer" | "system" => "system",
+        _ => "assistant",
+    }
+}
+
+fn convert_codex_item_with_tool(
+    item: &Value,
+    output_tool: Option<&str>,
+    session_id: &str,
+    model: Option<&String>,
+    line_timestamp: &str,
+    counter: &mut u64,
+    projection: decode::Projection,
 ) -> Option<ClaudeMessage> {
     let item_type = item.get("type").and_then(|t| t.as_str())?;
     *counter += 1;
@@ -1268,6 +1145,25 @@ fn convert_codex_item(
         .map(String::from)
         .unwrap_or_else(|| format!("codex-{counter}"));
 
+    // Ordinary text/image messages never emit tool blocks. A page index
+    // needs just identity and role. Find also needs the projected content.
+    if matches!(
+        projection,
+        decode::Projection::Index | decode::Projection::Search
+    ) && item_type == "message"
+    {
+        let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+        return Some(ClaudeMessage {
+            uuid,
+            message_type: message_kind(role).to_string(),
+            content: if projection == decode::Projection::Search {
+                convert_codex_content_array(item.get("content"))
+            } else {
+                None
+            },
+            ..Default::default()
+        });
+    }
     let timestamp = item
         .get("created_at")
         .and_then(|v| v.as_str())
@@ -1278,13 +1174,22 @@ fn convert_codex_item(
     match item_type {
         "message" => {
             let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-            let content = convert_codex_content_array(item.get("content"));
+            let content = if projection == decode::Projection::Stats {
+                None
+            } else {
+                convert_codex_content_array(item.get("content"))
+            };
 
-            Some(build_codex_message(
+            // Instructions Codex itself sends to the model (memory guide,
+            // multi-agent role, skills, permissions) are not replies: they
+            // show as a collapsed system prompt card, as other providers'
+            // system prompts do.
+            let instructions = matches!(role, "developer" | "system");
+            let mut msg = build_codex_message(
                 uuid,
                 session_id,
                 timestamp,
-                if role == "user" { "user" } else { "assistant" },
+                message_kind(role),
                 Some(role),
                 content,
                 if role == "assistant" {
@@ -1292,7 +1197,11 @@ fn convert_codex_item(
                 } else {
                     None
                 },
-            ))
+            );
+            if instructions {
+                msg.subtype = Some("system_prompt".to_string());
+            }
+            Some(msg)
         }
         "local_shell_call" => {
             let command = item
@@ -1365,20 +1274,18 @@ fn convert_codex_item(
                 model.cloned(),
             ))
         }
-        "function_call_output" => {
-            let output = item.get("output").cloned().unwrap_or(Value::Null);
-            let output = normalize_tool_output(output);
-            let call_id = item
-                .get("call_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let content = serde_json::json!([{
-                "type": "tool_result",
-                "tool_use_id": call_id,
-                "content": output
-            }]);
+        "function_call_output" | "custom_tool_call_output" => {
+            // The pairing step still has to distinguish a matched result
+            // from an orphan. Analytics never reads the output body.
+            let result = if projection == decode::Projection::Stats {
+                serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": item.get("call_id").and_then(Value::as_str).unwrap_or("")
+                })
+            } else {
+                codex_tool_result(item, &uuid, session_id, output_tool)
+            };
+            let content = Value::Array(vec![result]);
 
             Some(build_codex_message(
                 uuid,
@@ -1418,31 +1325,6 @@ fn convert_codex_item(
                 Some("assistant"),
                 Some(content),
                 model.cloned(),
-            ))
-        }
-        "custom_tool_call_output" => {
-            let output = item.get("output").cloned().unwrap_or(Value::Null);
-            let output = normalize_tool_output(output);
-            let call_id = item
-                .get("call_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let content = serde_json::json!([{
-                "type": "tool_result",
-                "tool_use_id": call_id,
-                "content": output
-            }]);
-
-            Some(build_codex_message(
-                uuid,
-                session_id,
-                timestamp,
-                "user",
-                Some("user"),
-                Some(content),
-                None,
             ))
         }
         "web_search_call" => {
@@ -1793,6 +1675,52 @@ fn normalize_web_search_input(action: Value) -> Value {
     Value::Object(input)
 }
 
+/// Preserve the decoded result envelope before either display merge. The
+/// provenance identifies the source output item, never the matched call.
+fn codex_tool_result(
+    item: &Value,
+    uuid: &str,
+    session_id: &str,
+    output_tool: Option<&str>,
+) -> Value {
+    let output = item.get("output").cloned().unwrap_or(Value::Null);
+    let plain_evidence = output.as_str().and_then(|raw| {
+        // Each dialect is authenticated by its producing raw tool, not a
+        // renderer alias. See evidence::authenticates_header for writer pins.
+        // Mismatched/MCP/unknown/orphan outputs still keep their exact raw data.
+        if evidence::authenticates_header(raw, output_tool) {
+            evidence::plain_output(raw, uuid)
+        } else {
+            raw.split_once("\nOutput:\n")
+                .map(|_| serde_json::json!({"raw":raw,"sourceMessageUuid":uuid}))
+        }
+    });
+    let wrapper = output
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(|parsed| parsed.get("output").is_some());
+    let content = wrapper.as_ref().map_or_else(
+        || normalize_tool_output(output),
+        |parsed| parsed["output"].clone(),
+    );
+    let mut result = serde_json::json!({
+        "type": "tool_result",
+        "tool_use_id": item.get("call_id").and_then(Value::as_str).unwrap_or(""),
+        "content": content
+    });
+    if let Some(plain_evidence) = plain_evidence {
+        result["codexOutput"] = plain_evidence;
+    }
+    if let Some(wrapper) = wrapper {
+        result["toolUseResult"] = wrapper;
+        result["toolUseResultSource"] = serde_json::json!({
+            "messageUuid": uuid, "sessionId": session_id,
+            "contentIndex": 0, "association": "single_result"
+        });
+    }
+    result
+}
+
 fn normalize_tool_output(output: Value) -> Value {
     let Value::String(raw) = output else {
         return output;
@@ -1811,61 +1739,6 @@ fn normalize_tool_output(output: Value) -> Value {
     }
 
     Value::String(raw)
-}
-
-fn try_merge_tool_result_into_previous(
-    messages: &mut [ClaudeMessage],
-    msg: &ClaudeMessage,
-) -> bool {
-    if msg.message_type != "user" {
-        return false;
-    }
-
-    let Some((tool_use_id, tool_result_block)) = extract_tool_result_block(msg) else {
-        return false;
-    };
-
-    for prev in messages.iter_mut().rev() {
-        if prev.message_type != "assistant" {
-            continue;
-        }
-        if has_matching_tool_use(prev, &tool_use_id) {
-            append_content_block(prev, tool_result_block);
-            return true;
-        }
-    }
-
-    false
-}
-
-fn extract_tool_result_block(msg: &ClaudeMessage) -> Option<(String, Value)> {
-    let arr = msg.content.as_ref()?.as_array()?;
-    let first = arr.first()?;
-    if first.get("type").and_then(Value::as_str) != Some("tool_result") {
-        return None;
-    }
-    let tool_use_id = first
-        .get("tool_use_id")
-        .and_then(Value::as_str)?
-        .to_string();
-    Some((tool_use_id, first.clone()))
-}
-
-fn has_matching_tool_use(msg: &ClaudeMessage, tool_use_id: &str) -> bool {
-    let Some(arr) = msg.content.as_ref().and_then(Value::as_array) else {
-        return false;
-    };
-    arr.iter().any(|item| {
-        item.get("type").and_then(Value::as_str) == Some("tool_use")
-            && item.get("id").and_then(Value::as_str) == Some(tool_use_id)
-    })
-}
-
-fn append_content_block(msg: &mut ClaudeMessage, block: Value) {
-    match &mut msg.content {
-        Some(Value::Array(arr)) => arr.push(block),
-        _ => msg.content = Some(Value::Array(vec![block])),
-    }
 }
 
 fn extract_first_tool_use(content: Option<&Value>) -> Option<Value> {
@@ -1963,6 +1836,80 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    #[test]
+    fn codex_plain_exit_header_preserves_source_evidence() {
+        for (tool, header, code) in [
+            (
+                "exec_command",
+                "Wall time: 0.1000 seconds\nProcess exited with code 0",
+                0,
+            ),
+            (
+                "write_stdin",
+                "Chunk ID: abc\nWall time: 0.1000 seconds\nProcess exited with code 2",
+                2,
+            ),
+            ("apply_patch", "Exit code: 0\nWall time: 0.1 seconds", 0),
+            ("shell_command", "Exit code: -1\nWall time: 0 seconds", -1),
+        ] {
+            let raw = format!("{header}\nOutput:\nError: ordinary stdout\nExit code: 7\nProcess exited with code 8\nOutput:\nExit code: 9");
+            let result = codex_tool_result(
+                &json!({"type":"function_call_output","call_id":"same","output":raw}),
+                "result-source",
+                "session",
+                Some(tool),
+            );
+            assert_eq!(result["codexOutput"]["exitCode"], code);
+            assert_eq!(result["codexOutput"]["raw"], raw);
+            assert_eq!(result["codexOutput"]["sourceMessageUuid"], "result-source");
+            assert_eq!(result["content"], raw.split_once("\nOutput:\n").unwrap().1);
+        }
+    }
+
+    #[test]
+    fn codex_mismatched_headers_keep_raw_without_exit() {
+        for tool in [
+            Some("exec_command"),
+            Some("write_stdin"),
+            Some("apply_patch"),
+            Some("shell_command"),
+            Some("shell"),
+            Some("local_shell"),
+            Some("container.exec"),
+            Some("mcp__srv__run"),
+            Some("unknown"),
+            Some("Bash"),
+            None,
+        ] {
+            for (label, supported) in [
+                (
+                    "Process exited with code 2",
+                    matches!(tool, Some("exec_command" | "write_stdin")),
+                ),
+                (
+                    "Exit code: 2",
+                    matches!(tool, Some("apply_patch" | "shell_command")),
+                ),
+            ] {
+                if supported {
+                    continue;
+                }
+                let raw = format!("Wall time: 0 seconds\n{label}\nOutput:\nsynthetic stdout");
+                let result = codex_tool_result(
+                    &json!({"type":"function_call_output","call_id":"same","output":raw}),
+                    "result-source",
+                    "session",
+                    tool,
+                );
+                assert_eq!(
+                    result["codexOutput"],
+                    json!({"raw":raw,"sourceMessageUuid":"result-source"}),
+                    "{tool:?}: {label}"
+                );
+            }
+        }
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         original: Option<OsString>,
@@ -2018,6 +1965,143 @@ mod tests {
         fs::write(&rollout_path, format!("{content}\n"))
             .expect("rollout fixture should be written");
         rollout_path
+    }
+
+    #[test]
+    fn project_scan_groups_active_and_archived_prefixes_and_reports_only_unread_rollouts() {
+        let root = tempfile::tempdir().unwrap();
+        let active = root.path().join("sessions/2026/03");
+        let archived = root.path().join("archived_sessions");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        let prefix = |cwd| session_meta_line_with("2026-03-04T00:00:00Z", "sess", cwd).to_string();
+        fs::write(active.join("rollout-a.jsonl"), prefix("/a")).unwrap();
+        fs::write(active.join("rollout-a.jsonl.zst"), "shadowed").unwrap();
+        fs::write(archived.join("rollout-b.jsonl"), prefix("/a")).unwrap();
+        let bytes = zstd::encode_all(prefix("/b").as_bytes(), 1).unwrap();
+        write_compressed_rollout(&archived, &bytes);
+        let broken = archived.join("rollout-broken.jsonl.zst");
+        fs::write(&broken, "bad zstd").unwrap();
+        let report = ScanReport::default();
+        let projects =
+            scan_projects_from_path_reporting(root.path().to_str().unwrap(), &report).unwrap();
+        let mut counts: Vec<_> = projects
+            .iter()
+            .map(|p| (p.actual_path.as_str(), p.session_count))
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [("/a", 2), ("/b", 1)]);
+        let unread = report.into_unread();
+        assert_eq!(unread.len(), 1);
+        assert!(unread[0].contains("rollout-broken.jsonl.zst"));
+        assert!(!FULL_READS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with(root.path())));
+    }
+
+    #[test]
+    #[serial]
+    fn a_project_scan_and_repeated_pages_share_one_cwd_read_per_rollout_version() {
+        let root = tempfile::tempdir().unwrap();
+        let _env = EnvVarGuard::set("CODEX_HOME", root.path());
+        let dir = root.path().join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        for suffix in ["jsonl", "jsonl.zst"] {
+            let file = dir.join(format!("rollout-cache-{suffix}.{suffix}"));
+            let write = |name: &str| {
+                let body = format!(
+                    "{}\n",
+                    json!({
+                        "type":"session_meta",
+                        "payload": { "id":"session", "cwd":name }
+                    })
+                );
+                let data = if suffix == "jsonl" {
+                    body.into_bytes()
+                } else {
+                    zstd::stream::encode_all(body.as_bytes(), 1).unwrap()
+                };
+                fs::write(&file, data).unwrap();
+            };
+            let reads = || {
+                STREAMED_READS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| *p == &file)
+                    .count()
+            };
+            write("/work/a");
+            let old = file.metadata().unwrap().modified().unwrap();
+            assert_eq!(
+                extract_project_scan_info(&file).unwrap().cwd.as_deref(),
+                Some("/work/a")
+            );
+            for _ in 0..3 {
+                assert!(cwd_lookup_allows(&file, "/work/a"));
+                assert!(!cwd_lookup_allows(&file, "/work/b"));
+            }
+            assert_eq!(reads(), 1);
+            // Replacement can preserve both the visible name and mtime.
+            fs::rename(&file, file.with_extension("old")).unwrap();
+            write("/work/b");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            assert!(!cwd_lookup_allows(&file, "/work/a"));
+            assert!(cwd_lookup_allows(&file, "/work/b"));
+            assert_eq!(reads(), 2);
+            fs::remove_file(&file).unwrap();
+            assert!(extract_session_cwd(&file).is_err());
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn watcher_routes_active_and_compressed_archived_sessions_without_probing_during_startup() {
+        use crate::commands::watcher::{prime_watch_signatures, to_file_watch_event};
+        use notify_debouncer_mini::{DebouncedEvent, DebouncedEventKind};
+        let home = crate::test_utils::SandboxHome::new();
+        let root = home.path().join(".codex");
+        let _env = EnvVarGuard::set("CODEX_HOME", &root);
+        let meta = r#"{"type":"session_meta","payload":{"id":"s","cwd":"/work/actual"}}"#;
+        for (folder, suffix) in [("sessions", ".jsonl"), ("archived_sessions", ".jsonl.zst")] {
+            let dir = root.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("rollout-watch{suffix}"));
+            fs::write(&path, "").unwrap();
+            prime_watch_signatures(&dir);
+            let event = DebouncedEvent {
+                path: path.clone(),
+                kind: DebouncedEventKind::Any,
+            };
+            assert!(to_file_watch_event(&event).is_none());
+            assert!(!STREAMED_READS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with(path.file_name().unwrap())));
+            let bytes = if folder == "sessions" {
+                meta.as_bytes().to_vec()
+            } else {
+                zstd::encode_all(meta.as_bytes(), 1).unwrap()
+            };
+            fs::write(&path, bytes).unwrap();
+            let actual = to_file_watch_event(&event).unwrap();
+            assert_eq!(actual.project_path, "codex:///work/actual");
+            assert_eq!(actual.session_path, path.to_string_lossy());
+            assert!(to_file_watch_event(&event).is_none());
+            fs::remove_file(&path).unwrap();
+            assert_eq!(
+                to_file_watch_event(&event).unwrap().project_path,
+                "codex://*"
+            );
+        }
     }
 
     fn create_codex_state_db(codex_home: &Path, rows: &[(&str, &str, &str)]) {
@@ -2353,7 +2437,7 @@ mod tests {
 
     #[test]
     fn merge_tool_result_into_previous_tool_use_message() {
-        let mut messages = vec![build_codex_message(
+        let mut messages = [build_codex_message(
             "assistant-1".to_string(),
             "session-1",
             "2026-02-19T12:00:00Z".to_string(),
@@ -2368,7 +2452,7 @@ mod tests {
             None,
         )];
 
-        let result_msg = build_codex_message(
+        let mut result_msg = build_codex_message(
             "user-1".to_string(),
             "session-1",
             "2026-02-19T12:00:01Z".to_string(),
@@ -2382,10 +2466,11 @@ mod tests {
             None,
         );
 
-        assert!(try_merge_tool_result_into_previous(
-            &mut messages,
-            &result_msg
-        ));
+        let mut owners = crate::models::tool_results::ToolOwners::default();
+        assert!(owners.remember(&messages[0], 0));
+        assert!(owners.move_results(&mut result_msg, |i, block| {
+            crate::models::tool_results::append_content_block(&mut messages[i], block);
+        }));
         let merged_arr = messages[0]
             .content
             .as_ref()
@@ -2568,6 +2653,72 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(1)
         );
+    }
+
+    #[test]
+    #[serial]
+    fn window_validates_before_reuse_and_rebuilds_on_append_and_replacement() {
+        let root = TempDir::new().unwrap();
+        let _guard = EnvVarGuard::set("CODEX_HOME", root.path());
+        let dir = root.path().join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("rollout-test.jsonl");
+        let row = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}).to_string();
+        fs::write(&path, &row).unwrap();
+        let path = path.canonicalize().unwrap();
+        let raw = path.to_str().unwrap();
+        let reads = || {
+            FULL_READS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| **p == path)
+                .count()
+        };
+        let waiting = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    waiting.wait();
+                    assert_eq!(window::page(raw, 0, 1).unwrap().total_count, 1);
+                });
+            }
+        });
+        let first = window::page(raw, 0, 1).unwrap();
+        let uuid = first.messages[0].uuid.clone();
+        assert_eq!(window::offset(raw, &uuid).unwrap(), Some(0));
+        assert_eq!(window::offset(raw, "missing").unwrap(), None);
+        assert_eq!(window::page(raw, 1, 1).unwrap().total_count, 1);
+        assert_eq!(reads(), 1);
+
+        fs::write(&path, format!("{row}\n{row}")).unwrap();
+        assert_eq!(window::offset(raw, &uuid).unwrap(), Some(1));
+        assert_eq!(reads(), 2);
+        let replacement = dir.join("other");
+        fs::write(&replacement, format!("{}\n{row}", row.replace("hi", "ok"))).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(window::page(raw, 1, 1).unwrap().messages[0]
+            .content
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("ok"));
+        assert_eq!(reads(), 3);
+        fs::remove_file(&path).unwrap();
+        assert!(window::page(raw, 0, 1).is_err());
+        assert!(window::offset(raw, &uuid).is_err());
+        let outside = root.path().join("rollout-test.jsonl");
+        fs::write(&outside, row).unwrap();
+        assert!(window::page(outside.to_str().unwrap(), 0, 1).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside, &path).unwrap();
+            assert!(window::page(raw, 0, 1).is_err());
+        }
+
+        let invalid = dir.join("rollout-corrupt.jsonl.zst");
+        fs::write(&invalid, b"not zstandard").unwrap();
+        assert!(window::page(invalid.to_str().unwrap(), 0, 1).is_err());
     }
 
     #[test]
@@ -3008,6 +3159,60 @@ mod tests {
                 .and_then(Value::as_str);
             assert_eq!(actual_text, Some(*text), "message {i} content");
         }
+    }
+
+    /// Instructions Codex sends as `developer` messages are a system prompt
+    /// card, not an assistant reply; the user's prompt and the reply keep
+    /// their roles.
+    #[test]
+    #[serial]
+    fn load_messages_shows_developer_instructions_as_a_system_prompt() {
+        let tmp = TempDir::new().expect("temp dir should be created");
+        let codex_home = tmp.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        fs::create_dir_all(&sessions_dir).expect("sessions dir should be created");
+        let _guard = EnvVarGuard::set("CODEX_HOME", &codex_home);
+        let rollout_path = sessions_dir.join("rollout-developer.jsonl");
+        let item = |id: &str, role: &str, kind: &str, text: &str| {
+            json!({
+                "timestamp": "2026-11-24T10:00:00Z",
+                "type": "response_item",
+                "payload": { "id": id, "type": "message", "role": role,
+                    "content": [{ "type": kind, "text": text }] }
+            })
+        };
+        let lines = [
+            json!({ "timestamp": "2026-11-24T10:00:00Z", "type": "session_meta", "payload": { "id": "sess-dev" } }),
+            item(
+                "d1",
+                "developer",
+                "input_text",
+                "## Memory\nUse the memory folder.",
+            ),
+            item("u1", "user", "input_text", "fix the bug"),
+            item("a1", "assistant", "output_text", "done"),
+        ];
+        let content = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&rollout_path, format!("{content}\n")).expect("fixture should be written");
+
+        let messages = load_messages(rollout_path.to_str().expect("UTF-8 path"))
+            .expect("rollout should be parsed");
+        let kinds: Vec<_> = messages
+            .iter()
+            .map(|m| (m.message_type.as_str(), m.subtype.as_deref()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("system", Some("system_prompt")),
+                ("user", None),
+                ("assistant", None)
+            ]
+        );
     }
 
     #[test]
@@ -3614,6 +3819,152 @@ mod tests {
 
     #[test]
     #[serial]
+    fn search_rejects_unselected_projects_before_decoding_and_skips_zero_limit() {
+        let tmp = TempDir::new().unwrap();
+        let sessions = tmp.path().join("sessions");
+        let archive = tmp.path().join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let time = "2026-02-01T11:30:00Z";
+        let selected = write_rollout_lines(
+            &sessions,
+            "rollout-selected.jsonl",
+            &[
+                session_meta_line_with(time, "selected", "/one/shared"),
+                user_message_line(time, "needle"),
+            ],
+        );
+        let excluded = format!(
+            "{}\n{}\n",
+            session_meta_line_with(time, "excluded", "/two/shared"),
+            user_message_line(time, "needle")
+        );
+        write_compressed_rollout(&archive, &zstd::encode_all(excluded.as_bytes(), 1).unwrap());
+        let _guard = EnvVarGuard::set("CODEX_HOME", tmp.path());
+        let full_reads = || {
+            FULL_READS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.starts_with(&root))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        let hits = search(
+            "needle",
+            1,
+            &json!({"projectPaths":["codex:///one/shared"]}),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "selected");
+        assert_eq!(full_reads(), [selected.canonicalize().unwrap()]);
+        assert!(search("needle", 0, &json!({})).unwrap().is_empty());
+        assert_eq!(full_reads().len(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn search_ranks_all_batches_by_absolute_time_then_unparseable_labels() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..35 {
+            let stamp = match i {
+                0 => "unparseable".to_owned(),
+                1 => "zz".to_owned(),
+                2 => "2026-02-01T16:20:00+05:00".to_owned(),
+                _ => format!("2026-02-01T11:{i:02}:01Z"),
+            };
+            let id = format!("batch-{i}");
+            write_rollout_lines(
+                &dir,
+                &format!("rollout-{id}.jsonl"),
+                &[
+                    session_meta_line_with(&stamp, &id, "/work"),
+                    user_message_line(&stamp, "needle"),
+                ],
+            );
+        }
+
+        let _guard = EnvVarGuard::set("CODEX_HOME", tmp.path());
+        let all = search("needle", 50, &json!({})).unwrap();
+        let ids: Vec<_> = all.iter().map(|m| m.session_id.as_str()).collect();
+        assert_eq!(ids.len(), 35);
+        assert_eq!(&ids[13..16], ["batch-21", "batch-20", "batch-2"]);
+        assert_eq!(&ids[33..], ["batch-1", "batch-0"]);
+        let top = search("needle", 15, &json!({})).unwrap();
+        assert_eq!(top.len(), 15);
+        for (a, b) in all.iter().zip(top) {
+            assert_eq!(
+                serde_json::to_value(a).unwrap(),
+                serde_json::to_value(b).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn search_prefilter_ignores_reasoning_token_counters_and_unrelated_joined_commands() {
+        let tmp = TempDir::new().unwrap();
+        let time = "2026-02-01T11:30:00Z";
+        let path = write_rollout_lines(
+            tmp.path(),
+            "rollout-counter.jsonl",
+            &[
+                json!({"type":"event_msg","timestamp":time,"payload":{
+                    "type":"token_count","info":{"last_token_usage":{"reasoning_output_tokens":2}}}}),
+                user_message_line(time, "plain text"),
+            ],
+        );
+        assert!(!RolloutQuery::new("log 2398/0 ").may_match(&path));
+        let shell = write_rollout_lines(
+            tmp.path(),
+            "rollout-shell.jsonl",
+            &[json!({"type":"response_item","timestamp":time,"payload":{
+                "type":"function_call","name":"exec_command","call_id":"cmd",
+                "arguments":json!({"cmd":["printf","sample"]}).to_string()}})],
+        );
+        assert!(!RolloutQuery::new("log 2398/0 ").may_match(&shell));
+        assert!(RolloutQuery::new("printf sample").may_match(&shell));
+        assert!(RolloutQuery::new("bash").may_match(&shell));
+    }
+
+    #[test]
+    #[serial]
+    fn search_finds_displayed_compaction_and_joined_commands_in_compressed_history() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("archived_sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let time = "2026-02-01T11:30:00Z";
+        let raw = [
+            session_meta_line_with(time, "archived", "/work"),
+            json!({"type":"compacted","timestamp":time,"payload":{}}),
+            json!({"type":"event_msg","timestamp":time,"payload":{"type":"context_compacted"}}),
+            json!({"type":"response_item","timestamp":time,"payload":{
+                "type":"local_shell_call","call_id":"one","action":{"command":["echo","토끼"]}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        write_compressed_rollout(&dir, &zstd::encode_all(raw.as_bytes(), 1).unwrap());
+        let _guard = EnvVarGuard::set("CODEX_HOME", tmp.path());
+        for query in [
+            "Conversation compacted",
+            "context compacted",
+            "echo 토끼",
+            "Bash",
+        ] {
+            let hits = search(query, 10, &json!({})).unwrap();
+            assert_eq!(hits.len(), 1, "{query}");
+            assert_eq!(hits[0].session_id, "archived");
+        }
+    }
+
+    #[test]
+    #[serial]
     fn search_prioritizes_conversation_text_over_tool_matches() {
         let tmp = TempDir::new().expect("temp dir should be created");
         let sessions_dir = tmp.path().join("sessions/2026/08/13");
@@ -3663,38 +4014,6 @@ mod tests {
     }
 
     #[test]
-    fn search_prefilter_matches_ascii_case_insensitively() {
-        assert!(bytes_contain_query_case_insensitive(
-            br#"{"text":"Windows Wallpaper Engine"}"#,
-            b"wallpaper"
-        ));
-        assert!(bytes_contain_query_case_insensitive(
-            br#"{"text":"WALLPAPER"}"#,
-            b"wallpaper"
-        ));
-        assert!(!bytes_contain_query_case_insensitive(
-            br#"{"text":"window manager"}"#,
-            b"wallpaper"
-        ));
-    }
-
-    #[test]
-    fn search_prefilter_matches_json_escaped_text() {
-        let tmp = TempDir::new().expect("temp dir should be created");
-        let rollout_path = tmp.path().join("rollout-escaped.jsonl");
-        fs::write(
-            &rollout_path,
-            concat!(
-                r#"{"timestamp":"2026-08-13T08:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"\u0077allpaper"}]}}"#,
-                "\n"
-            ),
-        )
-        .expect("rollout should be written");
-
-        assert!(rollout_might_contain_query(&rollout_path, "wallpaper"));
-    }
-
-    #[test]
     #[serial]
     fn search_ignores_developer_instruction_matches() {
         let tmp = TempDir::new().expect("temp dir should be created");
@@ -3729,6 +4048,54 @@ mod tests {
         let results = search("wallpaper", 100, &json!({})).expect("Codex search should succeed");
 
         assert!(results.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn search_distinguishes_same_named_project_paths_before_limit() {
+        let tmp = TempDir::new().expect("temp dir");
+        let sessions_dir = tmp.path().join("sessions/2026/08/13");
+        fs::create_dir_all(&sessions_dir).expect("sessions directory");
+        for (id, cwd, hour) in [
+            ("selected", "/work/client-a/app", "08"),
+            ("newer", "/work/client-b/app", "09"),
+        ] {
+            write_rollout_lines(
+                &sessions_dir,
+                &format!("rollout-2026-08-13T{hour}-00-00-{id}.jsonl"),
+                &[
+                    session_meta_line_with(&format!("2026-08-13T{hour}:00:00Z"), id, cwd),
+                    user_message_line(&format!("2026-08-13T{hour}:00:01Z"), "shared needle"),
+                ],
+            );
+        }
+        let _guard = EnvVarGuard::set("CODEX_HOME", tmp.path());
+        let selected = search(
+            "needle",
+            1,
+            &json!({
+                "projectPaths": ["codex:///work/client-a/app"]
+            }),
+        )
+        .expect("scoped search");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].session_id, "selected");
+        assert_eq!(selected[0].project_name.as_deref(), Some("app"));
+        let serialized = serde_json::to_value(&selected[0]).expect("serialize search hit");
+        assert_eq!(serialized["projectPath"], "codex:///work/client-a/app");
+
+        // Older callers can still request a name, intentionally matching both roots.
+        let legacy = search("needle", 10, &json!({"projects": ["app"]})).expect("legacy search");
+        assert_eq!(legacy.len(), 2);
+        assert!(search(
+            "needle",
+            10,
+            &json!({
+                "projectPaths": ["codex:///missing/app"]
+            })
+        )
+        .expect("missing path search")
+        .is_empty());
     }
 
     #[test]
@@ -3900,6 +4267,53 @@ mod tests {
         assert!(is_discoverable_rollout(&plain_path));
     }
 
+    fn write_compressed_rollout(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let path =
+            dir.join("rollout-2026-07-09T10-00-00-019cf000-ffff-7000-8000-f986e7b4c56a.jsonl.zst");
+        fs::write(&path, bytes).expect("write zst fixture");
+        path
+    }
+
+    #[test]
+    /// The cwd lookup stops decompressing at `session_meta`: it must not
+    /// depend on anything after it, such as a damaged tail.
+    fn extract_session_cwd_stops_decompressing_at_session_meta() {
+        let tmp = TempDir::new().expect("temp dir should be created");
+        let meta = session_meta_line_with("2026-07-09T10:00:00Z", "sess-zst", "/tmp/proj-z");
+        let mut bytes = zstd::encode_all(format!("{meta}\n").as_bytes(), 3).expect("zstd encode");
+        bytes.extend_from_slice(b"not a zstd frame");
+        let path = write_compressed_rollout(tmp.path(), &bytes);
+
+        assert_eq!(
+            extract_session_cwd(&path).unwrap().as_deref(),
+            Some("/tmp/proj-z")
+        );
+        // Only the discovery probe can stop early. Full reads must reject
+        // a bad tail rather than publishing incomplete messages or totals.
+        assert!(parse_rollout_file(&path).is_err());
+        assert!(extract_session_info(&path).is_err());
+    }
+
+    #[test]
+    /// Without `session_meta`, a compressed rollout is still read to the end
+    /// and the last `turn_context` wins, CRLF and a missing final newline
+    /// included.
+    fn extract_session_cwd_falls_back_for_compressed_rollout_without_meta() {
+        let tmp = TempDir::new().expect("temp dir should be created");
+        let body = format!(
+            "{}\r\n{}",
+            turn_context_line("2026-07-09T10:00:00Z", "/tmp/proj-a"),
+            turn_context_line("2026-07-09T10:00:02Z", "/tmp/proj-b"),
+        );
+        let bytes = zstd::encode_all(body.as_bytes(), 3).expect("zstd encode");
+        let path = write_compressed_rollout(tmp.path(), &bytes);
+
+        assert_eq!(
+            extract_session_cwd(&path).unwrap().as_deref(),
+            Some("/tmp/proj-b")
+        );
+    }
+
     #[test]
     /// Filename-derived session ids also work for compressed rollouts, whose
     /// `file_stem` still carries a ".jsonl" tail.
@@ -3914,5 +4328,146 @@ mod tests {
             session_id_from_rollout_filename(Path::new("rollout-short.jsonl")),
             None
         );
+    }
+
+    #[test]
+    #[serial]
+    fn watch_event_targets_the_rollout_project_and_keeps_the_session_path() {
+        use notify_debouncer_mini::{DebouncedEvent, DebouncedEventKind};
+        let _home = crate::test_utils::SandboxHome::new();
+        let root = tempfile::TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", root.path());
+        let body = br#"{"type":"session_meta","payload":{"id":"abc","cwd":"/work/project"}}"#;
+        for (dir, name, content) in [
+            ("sessions", "rollout-a.jsonl", body.to_vec()),
+            (
+                "archived_sessions",
+                "rollout-b.jsonl.zst",
+                zstd::encode_all(&body[..], 1).unwrap(),
+            ),
+        ] {
+            let path = root.path().join(dir).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+            let change = DebouncedEvent {
+                path: path.clone(),
+                kind: DebouncedEventKind::Any,
+            };
+            let event = crate::commands::watcher::to_file_watch_event(&change).unwrap();
+            assert_eq!(event.project_path, "codex:///work/project");
+            assert_eq!(event.session_path, path.to_string_lossy());
+            assert!(crate::commands::watcher::to_file_watch_event(&change).is_none());
+            fs::remove_file(&path).unwrap();
+            let deletion = crate::commands::watcher::to_file_watch_event(&change).unwrap();
+            assert_eq!(deletion.project_path, "codex://*");
+        }
+    }
+
+    #[test]
+    #[serial]
+    /// The single-pass grouping lists exactly what the per-project loader
+    /// does: plain and compressed, active and archived, with and without
+    /// `session_meta`, and with no cwd at all.
+    fn load_sessions_by_cwd_matches_per_project_loading() {
+        let tmp = TempDir::new().expect("temp dir should be created");
+        let active = tmp.path().join("sessions/2026/07/09");
+        let archived = tmp.path().join("archived_sessions");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        let name = |index: u8| {
+            format!("rollout-2026-07-09T10-00-00-019cf000-000{index}-7000-8000-f986e7b4c56a.jsonl")
+        };
+        let at = "2026-07-09T10:00:00Z";
+        // Newer than the first /tmp/a rollout and discovered after it, so
+        // the expected order differs from the discovery order.
+        let later = "2026-07-09T12:00:00Z";
+        let hello = user_message_line(at, "hello");
+
+        write_rollout_lines(
+            &active,
+            &name(1),
+            &[session_meta_line_with(at, "one", "/tmp/a"), hello.clone()],
+        );
+        write_rollout_lines(
+            &archived,
+            &name(2),
+            &[
+                turn_context_line(later, "/tmp/a"),
+                user_message_line(later, "hello"),
+            ],
+        );
+        write_rollout_lines(&archived, &name(3), std::slice::from_ref(&hello));
+        let compressed = format!(
+            "{}\n{hello}\n",
+            session_meta_line_with(at, "four", "/tmp/b")
+        );
+        fs::write(
+            archived.join(format!("{}.zst", name(4))),
+            zstd::encode_all(compressed.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+        let _guard = EnvVarGuard::set("CODEX_HOME", tmp.path());
+
+        let by_cwd = load_sessions_by_cwd().expect("grouped load");
+
+        let mut cwds: Vec<&str> = by_cwd.keys().map(String::as_str).collect();
+        cwds.sort_unstable();
+        assert_eq!(cwds, ["/tmp/a", "/tmp/b", "unknown"]);
+        for (cwd, grouped) in &by_cwd {
+            let single = load_sessions(&format!("codex://{cwd}"), false).expect("load");
+            assert_eq!(as_json(grouped), as_json(&single), "{cwd}");
+        }
+        assert_eq!(by_cwd["/tmp/a"].len(), 2);
+    }
+
+    fn as_json(sessions: &[ClaudeSession]) -> Vec<Value> {
+        sessions
+            .iter()
+            .map(|session| serde_json::to_value(session).unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    /// The per-project loader first asks the cwd lookup (the first
+    /// `session_meta` that carries a cwd), then the full parse (the first
+    /// `session_meta`, else the last `turn_context`). It lists a rollout only
+    /// when both agree, and the grouped loader must do the same.
+    fn load_sessions_by_cwd_drops_a_rollout_with_conflicting_cwds() {
+        let tmp = TempDir::new().expect("temp dir should be created");
+        let active = tmp.path().join("sessions/2026/07/09");
+        fs::create_dir_all(&active).unwrap();
+        let at = "2026-07-09T10:00:00Z";
+        let hello = user_message_line(at, "hello");
+        let meta_without_cwd = json!({
+            "timestamp": at,
+            "type": "session_meta",
+            "payload": { "id": "conflict" }
+        });
+        write_rollout_lines(
+            &active,
+            "rollout-2026-07-09T10-00-00-019cf000-0001-7000-8000-f986e7b4c56a.jsonl",
+            &[
+                meta_without_cwd,
+                session_meta_line_with(at, "replayed", "/tmp/a"),
+                turn_context_line(at, "/tmp/b"),
+                hello.clone(),
+            ],
+        );
+        write_rollout_lines(
+            &active,
+            "rollout-2026-07-09T10-00-00-019cf000-0002-7000-8000-f986e7b4c56a.jsonl",
+            &[session_meta_line_with(at, "plain", "/tmp/b"), hello],
+        );
+        let _guard = EnvVarGuard::set("CODEX_HOME", tmp.path());
+
+        for cwd in ["/tmp/a", "/tmp/b"] {
+            let grouped = load_sessions_by_cwd()
+                .expect("grouped load")
+                .remove(cwd)
+                .unwrap_or_default();
+            let single = load_sessions(&format!("codex://{cwd}"), false).expect("load");
+            assert_eq!(as_json(&grouped), as_json(&single), "{cwd}");
+        }
     }
 }

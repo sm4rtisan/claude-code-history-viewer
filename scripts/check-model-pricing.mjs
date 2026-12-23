@@ -16,11 +16,17 @@
  *
  * The script never edits the pricing file. Findings are for a human to verify
  * against the provider's page before touching user-facing cost numbers.
+ *
+ * Rates are compared as they are in effect on the check day (UTC today): an
+ * entry's `earlierRates` period that has not ended yet, else its own rates.
+ * Periods that have not ended are also listed as scheduled changes, so an
+ * upcoming price change is visible before it lands. They are not findings.
  */
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { splitKnownDifferences } from "./pricing-known-differences.mjs";
+import { ratesInEffect, upcomingChanges } from "./pricing-periods.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PRICING_PATH = path.join(ROOT, "src/data/model-pricing.json");
@@ -151,6 +157,7 @@ function main(pricing, litellmIndex, openrouterIndex) {
   const mismatches = [];
   const unmatched = [];
   const deprecations = [];
+  // UTC: the day `earlierRates` periods end on.
   const today = new Date().toISOString().slice(0, 10);
   const horizon = new Date(Date.now() + DEPRECATION_HORIZON_DAYS * 86_400_000).toISOString().slice(0, 10);
 
@@ -166,8 +173,9 @@ function main(pricing, litellmIndex, openrouterIndex) {
     // list it drift on their own and would only add noise.
     if (ours.deprecatedAt && ours.deprecatedAt <= today) continue;
 
-    if (litellm) mismatches.push(...compareLiteLLM(key, ours, litellm));
-    if (openrouter) mismatches.push(...compareOpenRouter(key, ours, openrouter));
+    const inEffect = ratesInEffect(ours, today);
+    if (litellm) mismatches.push(...compareLiteLLM(key, inEffect, litellm));
+    if (openrouter) mismatches.push(...compareOpenRouter(key, inEffect, openrouter));
 
     // LiteLLM also records "not sooner than" tentative dates; only a date we
     // do not have that falls inside the horizon needs a look.
@@ -193,14 +201,14 @@ function main(pricing, litellmIndex, openrouterIndex) {
     }
   }
 
-  return { mismatches, unmatched, deprecations, newModels };
+  return { mismatches, unmatched, deprecations, newModels, scheduled: upcomingChanges(pricing.models, today), today };
 }
 
 function render(pricing, result) {
-  const { mismatches, unmatched, deprecations, newModels, acknowledged } = result;
+  const { mismatches, unmatched, deprecations, newModels, acknowledged, scheduled } = result;
   const lines = [];
   lines.push(`# Model pricing watch`, ``);
-  lines.push(`Table audited **${pricing.auditedAt}** · ${Object.keys(pricing.models).length} entries · checked ${new Date().toISOString().slice(0, 10)}`, ``);
+  lines.push(`Table audited **${pricing.auditedAt}** · ${Object.keys(pricing.models).length} entries · checked ${result.today} (rates in effect on that UTC day)`, ``);
   lines.push(`Feeds are corroboration only. Confirm every change on the provider's official page (links in \`docs/pricing-sources/\`) before editing \`src/data/model-pricing.json\`.`, ``);
 
   lines.push(`## Rate mismatches (${mismatches.length})`, ``);
@@ -221,6 +229,18 @@ function render(pricing, result) {
   if (newModels.length) {
     lines.push(`| provider | model | listed | input | output |`, `|---|---|---|---|---|`);
     for (const n of newModels) lines.push(`| ${n.provider} | ${n.id} | ${n.created} | ${fmt(n.input)} | ${fmt(n.output)} |`);
+  } else lines.push(`None.`);
+  lines.push(``);
+
+  lines.push(`## Scheduled rate changes (${scheduled.length}, not counted)`, ``);
+  if (scheduled.length) {
+    lines.push(`Periods of \`earlierRates\` that have not ended: the rates hold through the last day, then change.`, ``);
+    lines.push(`| model | last day | changes on | input | output | cache read |`, `|---|---|---|---|---|---|`);
+    const move = (field, change) =>
+      change.before[field] === change.after[field] ? fmt(change.before[field]) : `${fmt(change.before[field])} → ${fmt(change.after[field])}`;
+    for (const c of scheduled) {
+      lines.push(`| ${c.key} | ${c.until} | ${c.from} | ${move("input", c)} | ${move("output", c)} | ${move("cacheRead", c)} |`);
+    }
   } else lines.push(`None.`);
   lines.push(``);
 

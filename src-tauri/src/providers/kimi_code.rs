@@ -3,14 +3,17 @@
 //! `~/.kimi-code`, a sibling of the old CLI's `~/.kimi` root, and both
 //! layouts may coexist on one machine (antigravity/antigravity-cli pattern).
 //!
-//! Layout (from `packages/agent-core-v2` sources of the kimi-code repo):
+//! Layout (from `packages/agent-core-v2` sources of the kimi-code repo, checked
+//! against a real 2.7.3 store):
 //!
 //! ```text
 //! ~/.kimi-code/                       # KIMI_CODE_HOME overrides this root
-//! ├── workspaces.json                 # { "workspaces": { "wd_<hash>": { root, name, … } } }
+//! ├── projects.json                   # { "schema_version": 2, "projects": {
+//! │                                   #   "<workspace id>": { root, name, kind, … } } }
 //! └── sessions/
-//!     └── wd_<hash>/                  # one workspace directory
-//!         └── session_<uuid>/
+//!     ├── wd_<slug>_<hash12>/         # implicit workspace (`kimi` run in a directory)
+//!     └── wm_<uuid>/                  # managed workspace (desktop app / `kimi web`)
+//!         └── session_<uuid>/         # same layout under both prefixes
 //!             ├── state.json          # { id, version: 2, cwd, title, lastPrompt,
 //!             │                       #   createdAt, updatedAt, … }
 //!             └── agents/
@@ -45,7 +48,10 @@
 //! content, and is skipped. Parsing is tolerant: malformed lines are
 //! skipped, never propagated as scan errors.
 
+use super::search_hits::{by_timestamp, RankedHits};
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
+use crate::providers::scan_report::ScanReport;
 use crate::utils::{build_provider_message, is_symlink, search_json_value_case_insensitive};
 use chrono::{TimeZone, Utc};
 use serde_json::{json, Value};
@@ -68,7 +74,10 @@ const AGENTS_DIR: &str = "agents";
 const MAIN_AGENT: &str = "main";
 const WIRE_FILE: &str = "wire.jsonl";
 const STATE_FILE: &str = "state.json";
-const WORKSPACES_FILE: &str = "workspaces.json";
+const PROJECTS_FILE: &str = "projects.json";
+/// Directory prefixes of workspace ids: `wd_<slug>_<hash12>` (implicit) and
+/// `wm_<uuid>` (managed).
+const WORKSPACE_PREFIXES: [&str; 2] = ["wd_", "wm_"];
 /// Content-addressed store for pasted images, beside each agent's wire.
 const BLOBS_DIR: &str = "blobs";
 /// Largest blob inlined as base64 into a message (8 MiB). Bigger images are
@@ -99,8 +108,14 @@ pub(crate) fn default_root() -> Option<PathBuf> {
 
 /// The sessions root (`<root>/sessions`), when it exists as a directory.
 fn sessions_root(root: &Path) -> Option<PathBuf> {
+    sessions_root_reporting(root, &ScanReport::default())
+}
+
+/// [`sessions_root`], recording in `report` a root that may not be looked
+/// into.
+fn sessions_root_reporting(root: &Path, report: &ScanReport) -> Option<PathBuf> {
     let root = root.join(SESSIONS_DIR);
-    (!is_symlink(&root) && root.is_dir()).then_some(root)
+    (!is_symlink(&root) && report.is_dir(&root)).then_some(root)
 }
 
 /// True when the default kimi-code root looks like a kimi-code store.
@@ -110,33 +125,48 @@ pub(crate) fn is_available() -> bool {
         .is_some_and(|root| has_any_session_dir(&root))
 }
 
-/// At least one `wd_*/session_*` directory exists under the sessions root.
+/// At least one `wd_*/session_*` or `wm_*/session_*` directory exists under
+/// the sessions root.
 fn has_any_session_dir(sessions_root: &Path) -> bool {
-    list_workspace_dirs(sessions_root)
+    let unreported = ScanReport::default();
+    list_workspace_dirs(sessions_root, &unreported)
         .iter()
-        .any(|dir| !list_session_dirs(dir).is_empty())
+        .any(|dir| !list_session_dirs(dir, &unreported).is_empty())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Provider interface (default-root wrappers)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Kimi-code projects, one per `wd_<hash>` workspace directory. Tolerant: a
+/// Kimi-code projects, one per `wd_<hash>` / `wm_<uuid>` workspace directory. Tolerant: a
 /// missing or unreadable store yields an empty list, never an error.
 pub fn scan_projects() -> Vec<ClaudeProject> {
+    scan_projects_reporting(&ScanReport::default())
+}
+
+/// [`scan_projects`], recording in `report` what it could not read.
+pub(crate) fn scan_projects_reporting(report: &ScanReport) -> Vec<ClaudeProject> {
     default_root()
-        .and_then(|root| sessions_root(&root))
-        .map(|root| scan_projects_from_root(&root))
+        .and_then(|root| sessions_root_reporting(&root, report))
+        .map(|root| scan_projects_from_root(&root, report))
         .unwrap_or_default()
 }
 
 /// Sessions for one workspace — the `kimi-code://`-stripped workspace dir.
 pub fn load_sessions(workspace_dir: &str) -> Result<Vec<ClaudeSession>, String> {
+    load_sessions_reporting(workspace_dir, &ScanReport::default())
+}
+
+/// [`load_sessions`], recording in `report` what it could not read.
+pub(crate) fn load_sessions_reporting(
+    workspace_dir: &str,
+    report: &ScanReport,
+) -> Result<Vec<ClaudeSession>, String> {
     let Some(root) = default_root() else {
         return Ok(Vec::new());
     };
     let workspace = resolve_workspace_dir(&root, workspace_dir)?;
-    Ok(load_sessions_from_dir(&workspace))
+    Ok(load_sessions_from_dir(&workspace, report))
 }
 
 /// True when `session_path` is a valid kimi-code session directory under
@@ -148,6 +178,29 @@ pub(crate) fn owns_session_path(session_path: &str) -> bool {
     validate_session_dir(&root, session_path).is_ok()
 }
 
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    wire_version(&validate_session_dir(&default_root()?, session_path).ok()?)
+}
+
+/// A wire can reference content-addressed images. Track edits to old
+/// blobs as well as creation of previously unresolved references.
+fn wire_version(dir: &Path) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    let mut inputs = vec![main_wire_path(dir)?];
+    let blobs = blobs_dir_for(dir)?;
+    if blobs.try_exists().ok()? {
+        for entry in fs::read_dir(blobs).ok()? {
+            let file = entry.ok()?;
+            if !file.file_type().ok()?.is_file() {
+                return None;
+            }
+            inputs.push(file.path());
+        }
+        inputs[1..].sort_unstable();
+    }
+    Version::files(inputs)?.optional(dir.join(STATE_FILE))
+}
+
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     let root = default_root().ok_or("Kimi Code root not found")?;
     load_messages_from_root(&root, session_path)
@@ -156,9 +209,17 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 /// Content search across kimi-code conversations. Tolerant: errors degrade
 /// to an empty result set.
 pub fn search(query: &str, limit: usize) -> Vec<ClaudeMessage> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(super) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     default_root()
         .and_then(|root| sessions_root(&root))
-        .map(|root| search_from_root(&root, query, limit))
+        .map(|root| search_from_root(&root, query, limit, filters))
         .unwrap_or_default()
 }
 
@@ -166,32 +227,28 @@ pub fn search(query: &str, limit: usize) -> Vec<ClaudeMessage> {
 // Root-parameterized implementation (fixture-testable)
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(crate) fn scan_projects_from_root(sessions_root: &Path) -> Vec<ClaudeProject> {
-    // Workspace roots come from workspaces.json (`root`/`name`); per-session
+/// The projects under a sessions root; the workspace and session
+/// directories and wires that could not be read are recorded in `report`.
+pub(crate) fn scan_projects_from_root(
+    sessions_root: &Path,
+    report: &ScanReport,
+) -> Vec<ClaudeProject> {
+    // Workspace roots and names come from projects.json; per-session
     // state.json cwd values are the fallback for unindexed workspaces.
-    let workspace_map = read_workspace_roots(sessions_root.parent().unwrap_or(sessions_root));
+    let workspace_index = read_workspace_index(sessions_root.parent().unwrap_or(sessions_root));
 
     let mut projects = Vec::new();
-    for workspace_dir in list_workspace_dirs(sessions_root) {
-        let sessions: Vec<ClaudeSession> = list_session_dirs(&workspace_dir)
+    for workspace_dir in list_workspace_dirs(sessions_root, report) {
+        let sessions: Vec<ClaudeSession> = list_session_dirs(&workspace_dir, report)
             .into_iter()
-            .filter_map(|dir| build_session(&dir))
+            .filter_map(|dir| build_session(&dir, report))
             .map(CodeSession::into_claude_session)
             .collect();
         if sessions.is_empty() {
             continue;
         }
 
-        let workspace_id = workspace_dir
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let actual_path = workspace_map
-            .get(&workspace_id)
-            .cloned()
-            .or_else(|| read_state_cwd(&workspace_dir))
-            .unwrap_or_else(|| workspace_id.clone());
-        let name = project_name_for_root(&actual_path, &workspace_id);
+        let (name, actual_path) = workspace_root(&workspace_dir, &workspace_index);
         let message_count = sessions.iter().map(|s| s.message_count).sum();
         let last_modified = sessions
             .iter()
@@ -202,7 +259,7 @@ pub(crate) fn scan_projects_from_root(sessions_root: &Path) -> Vec<ClaudeProject
 
         projects.push(ClaudeProject {
             name,
-            path: format!("{SCHEME}{}", workspace_dir.to_string_lossy()),
+            path: project_path_for(&workspace_dir),
             actual_path: actual_path.clone(),
             session_count: sessions.len(),
             message_count,
@@ -222,10 +279,15 @@ pub(crate) fn scan_projects_from_root(sessions_root: &Path) -> Vec<ClaudeProject
     projects
 }
 
-pub(crate) fn load_sessions_from_dir(workspace_dir: &Path) -> Vec<ClaudeSession> {
-    let mut sessions: Vec<ClaudeSession> = list_session_dirs(workspace_dir)
+/// The sessions of one workspace directory; the session directories and
+/// wires that could not be read are recorded in `report`.
+pub(crate) fn load_sessions_from_dir(
+    workspace_dir: &Path,
+    report: &ScanReport,
+) -> Vec<ClaudeSession> {
+    let mut sessions: Vec<ClaudeSession> = list_session_dirs(workspace_dir, report)
         .into_iter()
-        .filter_map(|dir| build_session(&dir))
+        .filter_map(|dir| build_session(&dir, report))
         .map(CodeSession::into_claude_session)
         .collect();
     sessions.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
@@ -260,6 +322,7 @@ pub(crate) fn load_messages_from_root(
         blobs_dir_for(&session_dir),
         &session_id,
         &fallback_ts,
+        &ScanReport::default(),
     ))
 }
 
@@ -267,15 +330,21 @@ pub(crate) fn search_from_root(
     sessions_root: &Path,
     query: &str,
     limit: usize,
+    filters: &SearchFilters<'_>,
 ) -> Vec<ClaudeMessage> {
     let query_lower = query.to_lowercase();
-    let workspace_map = read_workspace_roots(sessions_root.parent().unwrap_or(sessions_root));
+    let workspace_index = read_workspace_index(sessions_root.parent().unwrap_or(sessions_root));
 
-    let mut results = Vec::new();
-    for workspace_dir in list_workspace_dirs(sessions_root) {
-        let project_name = project_name_for_workspace(&workspace_dir, &workspace_map);
-        for session_dir in list_session_dirs(&workspace_dir) {
-            let Some(session) = build_session(&session_dir) else {
+    let mut results = RankedHits::new(limit, filters, by_timestamp);
+    let unreported = ScanReport::default();
+    for workspace_dir in list_workspace_dirs(sessions_root, &unreported) {
+        let (project_name, _) = workspace_root(&workspace_dir, &workspace_index);
+        let project_path = project_path_for(&workspace_dir);
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
+        for session_dir in list_session_dirs(&workspace_dir, &unreported) {
+            let Some(session) = build_session(&session_dir, &unreported) else {
                 continue;
             };
             for mut message in session.messages {
@@ -284,15 +353,16 @@ pub(crate) fn search_from_root(
                 });
                 if matches {
                     message.project_name = Some(project_name.clone());
+                    message.project_path = Some(project_path.clone());
                     results.push(message);
-                    if results.len() >= limit {
-                        return results;
+                    if results.source_full() {
+                        return results.into_candidates();
                     }
                 }
             }
         }
     }
-    results
+    results.into_candidates()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -365,10 +435,11 @@ impl CodeSession {
 }
 
 /// Fold one session directory's main wire into a `CodeSession`; `None` when
-/// the session has no readable wire or produces no viewer messages.
-fn build_session(session_dir: &Path) -> Option<CodeSession> {
+/// the session has no readable wire or produces no viewer messages. A wire
+/// that cannot be read is recorded in `report`.
+fn build_session(session_dir: &Path, report: &ScanReport) -> Option<CodeSession> {
     let wire = main_wire_path(session_dir)?;
-    if !wire.is_file() {
+    if !report.is_file(&wire) {
         return None;
     }
 
@@ -383,7 +454,7 @@ fn build_session(session_dir: &Path) -> Option<CodeSession> {
 
     // Scanning and search only read text metadata back out of the fold, so
     // they pass no blob store and leave `blobref:` parts verbatim.
-    let messages = fold_wire_messages(&wire, None, &session_id, &fallback_ts);
+    let messages = fold_wire_messages(&wire, None, &session_id, &fallback_ts, report);
     if messages.is_empty() {
         return None;
     }
@@ -432,13 +503,12 @@ fn build_session(session_dir: &Path) -> Option<CodeSession> {
     })
 }
 
-/// `wd_*` directories under the sessions root, sorted for stable output.
-fn list_workspace_dirs(sessions_root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(sessions_root) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
+/// `wd_*` and `wm_*` directories under the sessions root, sorted for stable
+/// output; what the listing cannot read is recorded in `report`.
+fn list_workspace_dirs(sessions_root: &Path, report: &ScanReport) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = report
+        .read_dir(sessions_root)
+        .into_iter()
         .filter(|entry| {
             entry
                 .file_type()
@@ -448,20 +518,23 @@ fn list_workspace_dirs(sessions_root: &Path) -> Vec<PathBuf> {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("wd_"))
+                .is_some_and(|name| {
+                    WORKSPACE_PREFIXES
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                })
         })
         .collect();
     dirs.sort();
     dirs
 }
 
-/// `session_*` directories under one workspace dir, sorted for stable output.
-fn list_session_dirs(workspace_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(workspace_dir) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
+/// `session_*` directories under one workspace dir, sorted for stable
+/// output; what the listing cannot read is recorded in `report`.
+fn list_session_dirs(workspace_dir: &Path, report: &ScanReport) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = report
+        .read_dir(workspace_dir)
+        .into_iter()
         .filter(|entry| {
             entry
                 .file_type()
@@ -513,9 +586,9 @@ fn read_state_json(session_dir: &Path) -> Option<Value> {
 }
 
 /// First non-empty `state.json` `cwd` among a workspace's sessions — the
-/// fallback project root when `workspaces.json` has no entry.
+/// fallback project root when `projects.json` has no entry.
 fn read_state_cwd(workspace_dir: &Path) -> Option<String> {
-    list_session_dirs(workspace_dir)
+    list_session_dirs(workspace_dir, &ScanReport::default())
         .into_iter()
         .find_map(|dir| {
             read_state_json(&dir)?
@@ -525,9 +598,16 @@ fn read_state_cwd(workspace_dir: &Path) -> Option<String> {
         })
 }
 
-/// `workspaces.json` → `wd_<id>` → workspace root path.
-fn read_workspace_roots(root: &Path) -> HashMap<String, String> {
-    let path = root.join(WORKSPACES_FILE);
+/// One `projects.json` entry: the workspace root and its display name.
+struct WorkspaceEntry {
+    root: String,
+    name: Option<String>,
+}
+
+/// `projects.json` (`schema_version` 2) → workspace id (`wd_…` / `wm_…`) →
+/// entry.
+fn read_workspace_index(root: &Path) -> HashMap<String, WorkspaceEntry> {
+    let path = root.join(PROJECTS_FILE);
     if is_symlink(&path) || !path.is_file() {
         return HashMap::new();
     }
@@ -539,16 +619,29 @@ fn read_workspace_roots(root: &Path) -> HashMap<String, String> {
     };
 
     value
-        .get("workspaces")
+        .get("projects")
         .and_then(Value::as_object)
-        .map(|workspaces| {
-            workspaces
+        .map(|projects| {
+            projects
                 .iter()
                 .filter_map(|(id, info)| {
-                    info.get("root")
+                    let root = info
+                        .get("root")
                         .and_then(Value::as_str)
-                        .filter(|root| !root.is_empty())
-                        .map(|root| (id.clone(), root.to_string()))
+                        .filter(|root| !root.is_empty())?;
+                    let name = info
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(ToOwned::to_owned);
+                    Some((
+                        id.clone(),
+                        WorkspaceEntry {
+                            root: root.to_string(),
+                            name,
+                        },
+                    ))
                 })
                 .collect()
         })
@@ -563,18 +656,32 @@ fn project_name_for_root(root: &str, workspace_id: &str) -> String {
         .unwrap_or_else(|| workspace_id.to_string())
 }
 
-fn project_name_for_workspace(
+/// A workspace directory's project name and root: the projects.json entry
+/// (`name`, `root`), else a session's state.json cwd as the root with its
+/// directory name as the name, else the id itself.
+fn workspace_root(
     workspace_dir: &Path,
-    workspace_map: &HashMap<String, String>,
-) -> String {
+    workspace_index: &HashMap<String, WorkspaceEntry>,
+) -> (String, String) {
     let id = workspace_dir
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    workspace_map
-        .get(&id)
-        .map(|root| project_name_for_root(root, &id))
-        .unwrap_or_else(|| id)
+    let entry = workspace_index.get(&id);
+    let root = entry
+        .map(|entry| entry.root.clone())
+        .or_else(|| read_state_cwd(workspace_dir))
+        .unwrap_or_else(|| id.clone());
+    let name = entry
+        .and_then(|entry| entry.name.clone())
+        .unwrap_or_else(|| project_name_for_root(&root, &id));
+    (name, root)
+}
+
+/// The opaque project identity (`ClaudeProject.path`) of a workspace dir,
+/// shared by scan and search so search hits group under their project.
+fn project_path_for(workspace_dir: &Path) -> String {
+    format!("{SCHEME}{}", workspace_dir.to_string_lossy())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -599,6 +706,9 @@ struct FoldedMessage {
     partial: bool,
     timestamp: String,
     model: Option<String>,
+    /// `true` while `model` is still the config alias from `profile.bind`;
+    /// the turn's `turn.ended.replyModel.model` replaces it with the real id.
+    model_is_alias: bool,
     /// Token counts from the `usage.record` events emitted inside this
     /// assistant step. Always `None` on non-assistant messages.
     usage: Option<TokenUsage>,
@@ -659,13 +769,14 @@ fn fold_wire_messages(
     blobs_dir: Option<PathBuf>,
     session_id: &str,
     fallback_ts: &str,
+    report: &ScanReport,
 ) -> Vec<ClaudeMessage> {
-    if is_symlink(wire_path) || !wire_path.is_file() {
+    if is_symlink(wire_path) || !report.is_file(wire_path) {
         return Vec::new();
     }
     // Streamed line-by-line: scan folds every session's journal, so whole
     // journal buffering would multiply peak memory by the session count.
-    let Ok(file) = fs::File::open(wire_path) else {
+    let Some(file) = report.read(wire_path, fs::File::open(wire_path)) else {
         return Vec::new();
     };
     let reader = std::io::BufReader::new(file);
@@ -702,6 +813,25 @@ fn fold_wire_messages(
                     .or_else(|| record.get("model").and_then(Value::as_str));
                 if let Some(alias) = alias {
                     state.model = Some(alias.to_string());
+                }
+            }
+            // The wire records the config alias (`profile.bind.modelAlias`,
+            // `usage.record.model`); the real model id is only written once
+            // the turn ends.
+            "turn.ended" => {
+                let reply_model = record
+                    .get("replyModel")
+                    .and_then(|reply| reply.get("model"))
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty());
+                if let Some(reply_model) = reply_model {
+                    for message in history
+                        .iter_mut()
+                        .filter(|message| message.model_is_alias && message.model == state.model)
+                    {
+                        message.model = Some(reply_model.to_string());
+                        message.model_is_alias = false;
+                    }
                 }
             }
             "context.append_message" => {
@@ -833,6 +963,7 @@ fn fold_append_message(
         partial: false,
         timestamp: timestamp.to_string(),
         model: state.model.clone(),
+        model_is_alias: state.model.is_some(),
         usage: None,
     };
 
@@ -865,6 +996,7 @@ fn fold_loop_event(
                 partial: true,
                 timestamp: timestamp.to_string(),
                 model: state.model.clone(),
+                model_is_alias: state.model.is_some(),
                 usage: None,
             });
         }
@@ -916,6 +1048,7 @@ fn fold_loop_event(
                 partial: false,
                 timestamp: timestamp.to_string(),
                 model: None,
+                model_is_alias: false,
                 usage: None,
             });
             flush_deferred(history, state);
@@ -979,6 +1112,7 @@ fn close_pending(history: &mut Vec<FoldedMessage>, state: &mut FoldState, timest
             partial: false,
             timestamp: timestamp.to_string(),
             model: None,
+            model_is_alias: false,
             usage: None,
         });
     }
@@ -1097,6 +1231,7 @@ fn fold_apply_compaction(
             partial: false,
             timestamp: timestamp.to_string(),
             model: None,
+            model_is_alias: false,
             usage: None,
         });
     }
@@ -1105,6 +1240,49 @@ fn fold_apply_compaction(
 // ─────────────────────────────────────────────────────────────────────────────
 // Folded message → viewer message
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// `true` when `text` is nothing but `<system-reminder>…</system-reminder>`
+/// blocks — the wrapper the viewer already collapses as injected context
+/// (`isInjectedWrapperText` in `messageKinds.ts`).
+fn is_system_reminder_only(text: &str) -> bool {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some(body) = rest.strip_prefix(OPEN) else {
+            return false;
+        };
+        let Some(end) = body.find(CLOSE) else {
+            return false;
+        };
+        rest = body[end + CLOSE.len()..].trim_start();
+    }
+    true
+}
+
+/// A message the producer marks as injected (`origin.kind:"injection"`) was
+/// added by the agent, not typed by the user. `<system-reminder>` injections
+/// stay: the viewer shows them as a collapsed "Injected context" card. Any
+/// other injected text (tower-inbox steering, backgrounded-shell notices,
+/// repeat-breaker reminders, empty tool-schema carriers) is dropped, like
+/// the other providers' injected-only context.
+fn is_uncollapsible_injection(message: &FoldedMessage) -> bool {
+    if message.origin_kind() != Some("injection") {
+        return false;
+    }
+    let collapsible = !message.content.is_empty()
+        && message.content.iter().all(|part| {
+            part.get("type").and_then(Value::as_str) == Some("text")
+                && part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_system_reminder_only)
+        });
+    !collapsible
+}
 
 fn convert_folded_message(
     message: FoldedMessage,
@@ -1116,8 +1294,12 @@ fn convert_folded_message(
 
     match message.role.as_str() {
         "user" | "system" => {
-            // System-side appends (injections, notices) render as user
-            // turns, the same mapping the old CLI reader uses.
+            if is_uncollapsible_injection(&message) {
+                return None;
+            }
+            // Remaining system-side appends (system-reminder injections)
+            // render as user turns, the same mapping the old CLI reader
+            // uses.
             let mut blocks = message.content;
             for call in &message.tool_calls {
                 blocks.push(call.clone());
@@ -1164,8 +1346,10 @@ fn convert_folded_message(
                 "tool_use_id": message.tool_call_id.unwrap_or_default(),
                 "content": content,
             });
-            if message.is_error == Some(true) {
-                block["is_error"] = json!(true);
+            // Preserve optional false as well as true, without defaulting absence.
+            // https://github.com/MoonshotAI/kimi-code/blob/a2afdbc7d1fa0737d45d5780cc6c2bd38e477b55/packages/agent-core-v2/src/agent/contextMemory/loopEventFold.ts#L192-L205
+            if let Some(is_error) = message.is_error {
+                block["is_error"] = json!(is_error);
             }
             Some(build_provider_message(
                 PROVIDER_ID,
@@ -1400,21 +1584,24 @@ mod tests {
         // `C:\tmp\demo-project` and those backslashes have to be JSON-escaped,
         // which a raw string cannot do (#541).
         fs::write(
-            root.join(WORKSPACES_FILE),
+            root.join(PROJECTS_FILE),
             serde_json::json!({
-                "version": 1,
-                "workspaces": {
+                "schema_version": 2,
+                "projects": {
                     "wd_demo_abc123": {
                         "root": crate::test_utils::abs("tmp/demo-project"),
                         "name": "demo-project",
+                        "kind": "implicit",
                         "created_at": "2026-08-01T00:00:00.000Z",
                         "last_opened_at": "2026-08-02T00:00:00.000Z",
                     }
-                }
+                },
+                "deleted_project_ids": [],
+                "idempotency_keys": {},
             })
             .to_string(),
         )
-        .expect("write workspaces.json");
+        .expect("write projects.json");
     }
 
     fn write_session(
@@ -1479,7 +1666,7 @@ mod tests {
             &default_state(),
             &full_turn_wire(),
         );
-        // Not in workspaces.json → falls back to state.json cwd.
+        // Not in projects.json → falls back to state.json cwd.
         let other_state = serde_json::json!({
             "id": "session_y",
             "version": 2,
@@ -1498,12 +1685,12 @@ mod tests {
         // A workspace with no valid sessions is not a project.
         fs::create_dir_all(sessions_root(&root).join("wd_empty")).expect("empty workspace");
 
-        let mut projects = scan_projects_from_root(&sessions_root(&root));
+        let mut projects = scan_projects_from_root(&sessions_root(&root), &ScanReport::default());
         projects.sort_by(|a, b| a.path.cmp(&b.path));
 
         assert_eq!(projects.len(), 2);
         // Path order: `wd_demo_abc123` < `wd_other_zzz`.
-        // Named workspace root (workspaces.json) wins for the indexed one…
+        // Named workspace root (projects.json) wins for the indexed one…
         assert_eq!(projects[0].name, "demo-project");
         assert_eq!(
             projects[0].path,
@@ -1541,7 +1728,7 @@ mod tests {
             &full_turn_wire(),
         );
 
-        let projects = scan_projects_from_root(&sessions_root(&root));
+        let projects = scan_projects_from_root(&sessions_root(&root), &ScanReport::default());
 
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].name, "my-repo");
@@ -1561,7 +1748,10 @@ mod tests {
             &full_turn_wire(),
         );
 
-        let sessions = load_sessions_from_dir(&sessions_root(&root).join("wd_demo_abc123"));
+        let sessions = load_sessions_from_dir(
+            &sessions_root(&root).join("wd_demo_abc123"),
+            &ScanReport::default(),
+        );
 
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "session_one");
@@ -1597,7 +1787,10 @@ mod tests {
             &full_turn_wire(),
         );
 
-        let sessions = load_sessions_from_dir(&sessions_root(&root).join("wd_demo_abc123"));
+        let sessions = load_sessions_from_dir(
+            &sessions_root(&root).join("wd_demo_abc123"),
+            &ScanReport::default(),
+        );
 
         let by_id = |id: &str| sessions.iter().find(|s| s.session_id == id).unwrap();
         assert_eq!(
@@ -1623,9 +1816,42 @@ mod tests {
             &full_turn_wire(),
         );
 
-        let sessions = load_sessions_from_dir(&sessions_root(&root).join("wd_demo_abc123"));
+        let sessions = load_sessions_from_dir(
+            &sessions_root(&root).join("wd_demo_abc123"),
+            &ScanReport::default(),
+        );
 
         assert_eq!(sessions[0].summary.as_deref(), Some("Custom title"));
+    }
+
+    #[test]
+    fn outcome_preservation_keeps_explicit_false() {
+        for flag in [None, Some(false), Some(true)] {
+            let temp = TempDir::new().expect("temp dir");
+            let root = code_root(&temp);
+            let wires: Vec<String> = full_turn_wire()
+                .iter()
+                .map(|line| {
+                    if let Some(value) = flag {
+                        line.replace(
+                            "\"output\":\"fn main() {}\"",
+                            &format!("\"output\":\"fn main() {{}}\",\"isError\":{value}"),
+                        )
+                    } else {
+                        (*line).to_string()
+                    }
+                })
+                .collect();
+            let refs: Vec<&str> = wires.iter().map(String::as_str).collect();
+            let dir = write_session(&root, "wd_a", "session_x", &default_state(), &refs);
+            let messages = load_messages_from_root(&root, &dir.to_string_lossy()).unwrap();
+            assert_eq!(
+                messages[2].content.as_ref().unwrap()[0]
+                    .get("is_error")
+                    .and_then(Value::as_bool),
+                flag
+            );
+        }
     }
 
     #[test]
@@ -1796,7 +2022,7 @@ mod tests {
         let wire = vec![
             r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"keep"}],"toolCalls":[],"origin":{"kind":"user"},"id":"m1"},"time":1786959458516}"#,
             // Owned by m2 → must be cut together with m2.
-            r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"owned injection"}],"toolCalls":[],"origin":{"kind":"injection","ownerPromptId":"m2"},"id":"i1"},"time":1786959458517}"#,
+            r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\nowned injection\n</system-reminder>"}],"toolCalls":[],"origin":{"kind":"injection","ownerPromptId":"m2"},"id":"i1"},"time":1786959458517}"#,
             r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"drop"}],"toolCalls":[],"origin":{"kind":"user"},"id":"m2"},"time":1786959458518}"#,
             r#"{"type":"context.undo","count":1,"time":1786959458519}"#,
         ];
@@ -1820,7 +2046,7 @@ mod tests {
         let wire = vec![
             r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"keep"}],"toolCalls":[],"origin":{"kind":"user"},"id":"m1"},"time":1786959458516}"#,
             // Owned by m1 → NOT cut by undoing m2.
-            r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"foreign injection"}],"toolCalls":[],"origin":{"kind":"injection","ownerPromptId":"m1"},"id":"i1"},"time":1786959458517}"#,
+            r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\nforeign injection\n</system-reminder>"}],"toolCalls":[],"origin":{"kind":"injection","ownerPromptId":"m1"},"id":"i1"},"time":1786959458517}"#,
             r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"drop"}],"toolCalls":[],"origin":{"kind":"user"},"id":"m2"},"time":1786959458518}"#,
             r#"{"type":"context.undo","count":1,"time":1786959458519}"#,
         ];
@@ -1832,7 +2058,7 @@ mod tests {
         assert_eq!(messages.len(), 2, "the foreign injection survives");
         assert_eq!(
             messages[1].content.as_ref().unwrap()[0]["text"],
-            "foreign injection"
+            "<system-reminder>\nforeign injection\n</system-reminder>"
         );
     }
 
@@ -1983,14 +2209,68 @@ mod tests {
             &full_turn_wire(),
         );
 
-        let results = search_from_root(&sessions_root(&root), "main.rs", 10);
+        let results = search_from_root(
+            &sessions_root(&root),
+            "main.rs",
+            10,
+            &SearchFilters::unrestricted(),
+        );
         // Both the tool args and the closing assistant text match.
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()
             .all(|message| message.project_name.as_deref() == Some("demo-project")));
 
-        assert!(search_from_root(&sessions_root(&root), "no-such-token", 10).is_empty());
+        assert!(search_from_root(
+            &sessions_root(&root),
+            "no-such-token",
+            10,
+            &SearchFilters::unrestricted()
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn search_hits_carry_the_scanned_project_path_of_same_named_workspaces() {
+        let temp = TempDir::new().expect("temp dir");
+        let root = code_root(&temp);
+        for (workspace, session, cwd) in [
+            ("wd_a", "session_a", "work/client-a/app"),
+            ("wd_b", "session_b", "work/client-b/app"),
+        ] {
+            let state = serde_json::json!({
+                "id": session,
+                "version": 2,
+                "cwd": crate::test_utils::abs(cwd),
+                "createdAt": 1786957369672u64,
+            })
+            .to_string();
+            write_session(&root, workspace, session, &state, &full_turn_wire());
+        }
+        let sessions = sessions_root(&root);
+
+        let projects = scan_projects_from_root(&sessions, &ScanReport::default());
+        assert_eq!(projects.len(), 2);
+        assert!(projects.iter().all(|p| p.name == "app"));
+        assert_ne!(projects[0].path, projects[1].path);
+        let session_project: HashMap<String, String> = projects
+            .iter()
+            .flat_map(|project| {
+                let dir = project.path.strip_prefix(SCHEME).expect("scheme");
+                load_sessions_from_dir(Path::new(dir), &ScanReport::default())
+                    .into_iter()
+                    .map(move |session| (session.session_id, project.path.clone()))
+            })
+            .collect();
+
+        let results = search_from_root(&sessions, "main.rs", 10, &SearchFilters::unrestricted());
+        assert_eq!(results.len(), 4);
+        for hit in &results {
+            let expected = session_project
+                .get(&hit.session_id)
+                .expect("scanned session");
+            assert_eq!(hit.project_path.as_ref(), Some(expected));
+        }
     }
 
     #[cfg(unix)]
@@ -2163,7 +2443,16 @@ mod tests {
         fs::create_dir_all(&blobs).expect("create blobs dir");
         fs::write(blobs.join("deadbeef"), [0x89u8, 0x50, 0x4e, 0x47]).expect("write blob");
 
-        let hits = search_from_root(&sessions, "needle", 10);
+        let version = || wire_version(&session_dir);
+        let with_image = version().unwrap();
+        fs::write(blobs.join("deadbeef"), [1, 2]).unwrap();
+        assert_ne!(version().unwrap(), with_image);
+        let updated = version().unwrap();
+        fs::remove_file(blobs.join("deadbeef")).unwrap();
+        assert_ne!(version().unwrap(), updated);
+        fs::write(blobs.join("deadbeef"), [0x89u8, 0x50, 0x4e, 0x47]).unwrap();
+
+        let hits = search_from_root(&sessions, "needle", 10, &SearchFilters::unrestricted());
         let parts = hits[0]
             .content
             .as_ref()
@@ -2266,7 +2555,7 @@ mod tests {
                 "a symlinked `{link_at}` directory must not be traversed"
             );
             assert!(
-                scan_projects_from_root(&sessions_root(&root)).is_empty(),
+                scan_projects_from_root(&sessions_root(&root), &ScanReport::default()).is_empty(),
                 "scanning must skip a session behind a symlinked `{link_at}`"
             );
         }
@@ -2323,7 +2612,219 @@ mod tests {
         fs::create_dir_all(&session_dir).expect("create session dir");
         fs::write(session_dir.join(STATE_FILE), default_state()).expect("write state");
 
-        let projects = scan_projects_from_root(&sessions_root(&root));
+        let projects = scan_projects_from_root(&sessions_root(&root), &ScanReport::default());
         assert!(projects.is_empty());
+    }
+
+    /// Records copied from a real Kimi Code 2.7.3 managed-workspace session
+    /// (`sessions/wm_<uuid>/session_<uuid>`, created through `kimi web`),
+    /// trimmed to one turn; paths neutralised.
+    fn managed_turn_wire() -> Vec<&'static str> {
+        vec![
+            r#"{"type":"profile.bind","agentId":"main","modelAlias":"shim","profileName":"agent","thinkingEffort":"off","time":1795578480271}"#,
+            r#"{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"Read src/math.js and add a function mul(a, b) that returns a*b, exported like add."}],"origin":{"kind":"user"},"promptId":"round-1","turnId":0,"trigger":"normal","time":1795578515464}"#,
+            r#"{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"Read src/math.js and add a function mul(a, b) that returns a*b, exported like add."}],"toolCalls":[],"id":"round-1","origin":{"kind":"user"}},"time":1795578515466}"#,
+            r#"{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\nToday's date is 2026-11-25, in the local client machine's timezone (Asia/Seoul). The current date is restated in a reminder whenever it changes; rely on the latest such reminder for the current date. DO NOT mention this to the user explicitly.\n</system-reminder>"}],"toolCalls":[],"origin":{"kind":"injection","variant":"date_change","disclosure":{"kind":"date","renderGeneration":1,"localDate":"2026-11-25","timeZone":"Asia/Seoul"}}},"time":1795578515480}"#,
+            r#"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"fdd49a3a-7be9-4d76-a427-342d90934d48","turnId":"0","step":1},"time":1795578515491}"#,
+            r#"{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","uuid":"efd3a988-79dc-43a0-b283-6b9195610bc8","turnId":"0","step":1,"stepUuid":"fdd49a3a-7be9-4d76-a427-342d90934d48","block":0,"part":{"type":"text","text":"Read src/math.js"},"startedAt":1795578516167,"durationMs":0},"time":1795578516187}"#,
+            r#"{"type":"usage.record","agentId":"main","model":"shim","usage":{"inputOther":11418,"output":5,"inputCacheCreation":0},"usageScope":"turn","time":1795578516187}"#,
+            r#"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","uuid":"fdd49a3a-7be9-4d76-a427-342d90934d48","turnId":"0","step":1,"finishReason":"end_turn","usage":{"inputOther":11418,"output":5,"inputCacheCreation":0},"messageId":"chatcmpl-5","providerFinishReason":"completed","rawFinishReason":"stop"},"time":1795578516188}"#,
+            r#"{"type":"turn.ended","agentId":"main","turnId":0,"reason":"completed","durationMs":721,"replyModel":{"provider":"openai","model":"qwen2.5-coder:7b"},"time":1795578516189}"#,
+        ]
+    }
+
+    /// `projects.json` as the real 2.7.3 store writes it: an implicit and a
+    /// managed workspace sharing one root.
+    fn write_real_projects_json(root: &Path) {
+        let demo = crate::test_utils::abs("home/user/demo");
+        fs::write(
+            root.join(PROJECTS_FILE),
+            serde_json::json!({
+                "schema_version": 2,
+                "projects": {
+                    "wd_demo_79f6aa9afebf": {
+                        "root": demo,
+                        "name": "demo",
+                        "kind": "implicit",
+                        "created_at": "2026-11-25T03:33:58.759Z",
+                        "last_opened_at": "2026-11-25T03:47:18.752Z",
+                    },
+                    "wm_e33ad42e-c16b-48a4-b952-0a7ef17faf39": {
+                        "root": demo,
+                        "name": "demo-managed",
+                        "kind": "managed",
+                        "created_at": "2026-11-25T03:47:56.570Z",
+                        "last_opened_at": "2026-11-25T03:48:00.191Z",
+                    }
+                },
+                "deleted_project_ids": [],
+                "idempotency_keys": {},
+            })
+            .to_string(),
+        )
+        .expect("write projects.json");
+    }
+
+    #[test]
+    fn managed_workspaces_are_listed_with_their_projects_json_identity() {
+        let temp = TempDir::new().expect("temp dir");
+        let root = code_root(&temp);
+        write_real_projects_json(&root);
+        // The managed session's own cwd differs from the indexed root, so the
+        // assertions below can only pass by reading projects.json.
+        let state = serde_json::json!({
+            "id": "session_9af8508b-cba9-438d-a8e9-7cd641e42534",
+            "version": 2,
+            "cwd": crate::test_utils::abs("home/user/elsewhere"),
+            "archived": false,
+            "agents": { "main": { "type": "main" } },
+            "custom": {},
+            "title": "Managed workspace sample",
+            "titleKind": "custom",
+            "isCustomTitle": true,
+            "createdAt": 1795578480211u64,
+            "updatedAt": 1795578526779u64,
+        })
+        .to_string();
+        write_session(
+            &root,
+            "wm_e33ad42e-c16b-48a4-b952-0a7ef17faf39",
+            "session_9af8508b-cba9-438d-a8e9-7cd641e42534",
+            &state,
+            &managed_turn_wire(),
+        );
+        assert!(
+            has_any_session_dir(&sessions_root(&root)),
+            "a store holding only a managed workspace is available"
+        );
+
+        let projects = scan_projects_from_root(&sessions_root(&root), &ScanReport::default());
+
+        assert_eq!(projects.len(), 1, "the wm_ workspace is a project");
+        assert_eq!(projects[0].name, "demo-managed");
+        assert_eq!(
+            projects[0].actual_path,
+            crate::test_utils::abs("home/user/demo")
+        );
+        assert_eq!(projects[0].session_count, 1);
+
+        let workspace_dir = root
+            .join(SESSIONS_DIR)
+            .join("wm_e33ad42e-c16b-48a4-b952-0a7ef17faf39");
+        let sessions = load_sessions_from_dir(&workspace_dir, &ScanReport::default());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].summary.as_deref(),
+            Some("Managed workspace sample")
+        );
+
+        let hits = search_from_root(
+            &sessions_root(&root),
+            "math.js",
+            10,
+            &SearchFilters::unrestricted(),
+        );
+        assert!(!hits.is_empty(), "search reads wm_ workspaces too");
+        assert!(hits
+            .iter()
+            .all(|hit| hit.project_name.as_deref() == Some("demo-managed")));
+    }
+
+    #[test]
+    fn implicit_and_managed_workspaces_sharing_a_root_stay_distinct_projects() {
+        let temp = TempDir::new().expect("temp dir");
+        let root = code_root(&temp);
+        write_real_projects_json(&root);
+        let state = serde_json::json!({
+            "id": "session_x",
+            "version": 2,
+            "cwd": crate::test_utils::abs("home/user/demo"),
+            "createdAt": 1795578480211u64,
+        })
+        .to_string();
+        write_session(
+            &root,
+            "wd_demo_79f6aa9afebf",
+            "session_a",
+            &state,
+            &managed_turn_wire(),
+        );
+        write_session(
+            &root,
+            "wm_e33ad42e-c16b-48a4-b952-0a7ef17faf39",
+            "session_b",
+            &state,
+            &managed_turn_wire(),
+        );
+
+        let mut projects = scan_projects_from_root(&sessions_root(&root), &ScanReport::default());
+        projects.sort_by(|a, b| a.name.cmp(&b.name));
+
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].name, "demo");
+        assert_eq!(projects[1].name, "demo-managed");
+        assert_ne!(projects[0].path, projects[1].path);
+    }
+
+    #[test]
+    fn assistant_model_is_the_turn_reply_model_not_the_config_alias() {
+        let temp = TempDir::new().expect("temp dir");
+        let root = code_root(&temp);
+        let mut wire = managed_turn_wire();
+        // A second turn the journal was cut in (no `turn.ended`) keeps the
+        // alias — the real id is not written yet.
+        wire.extend([
+            r#"{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"Run npm test and tell me why it fails."}],"toolCalls":[],"id":"round-2","origin":{"kind":"user"}},"time":1795578524222}"#,
+            r#"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"s2","turnId":"1","step":1},"time":1795578524230}"#,
+            r#"{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","uuid":"p2","turnId":"1","step":1,"stepUuid":"s2","block":0,"part":{"type":"text","text":"Run npm test"}},"time":1795578524540}"#,
+        ]);
+        let session_dir = write_session(&root, "wd_a", "session_x", &default_state(), &wire);
+
+        let messages =
+            load_messages_from_root(&root, &session_dir.to_string_lossy()).expect("load messages");
+
+        let assistants: Vec<_> = messages
+            .iter()
+            .filter(|message| message.message_type == "assistant")
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert_eq!(assistants[0].model.as_deref(), Some("qwen2.5-coder:7b"));
+        assert_eq!(assistants[1].model.as_deref(), Some("shim"));
+    }
+
+    #[test]
+    fn only_system_reminder_injections_are_kept() {
+        let temp = TempDir::new().expect("temp dir");
+        let root = code_root(&temp);
+        let mut wire = managed_turn_wire();
+        wire.extend([
+            // Real: the permission-mode notice, written once per prompt.
+            r#"{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\nAuto permission mode is active. Tool approvals will be handled automatically while this mode remains enabled.\n  - Continue normally without pausing for approval prompts.\n</system-reminder>"}],"toolCalls":[],"origin":{"kind":"injection","variant":"permission_mode"}},"time":1795578515481}"#,
+            // Producer shapes with no `<system-reminder>` wrapper
+            // (kimi-code 2.7.3 `dist/main.mjs`: `shell_command_backgrounded`,
+            // `tower_inbox_steer`, and the empty-content tool-schema carrier).
+            r#"{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"Command moved to the background."}],"toolCalls":[],"origin":{"kind":"injection","variant":"shell_command_backgrounded"}},"time":1795578515482}"#,
+            r#"{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"[tower inbox] new message from planner"}],"toolCalls":[],"origin":{"kind":"injection","variant":"tower_inbox_steer"}},"time":1795578515483}"#,
+            r#"{"type":"context.append_message","agentId":"main","message":{"role":"system","content":[],"toolCalls":[],"origin":{"kind":"injection","variant":"dynamic_tool_schema"}},"time":1795578515484}"#,
+        ]);
+        let session_dir = write_session(&root, "wd_a", "session_x", &default_state(), &wire);
+
+        let messages =
+            load_messages_from_root(&root, &session_dir.to_string_lossy()).expect("load messages");
+
+        let user_texts: Vec<String> = messages
+            .iter()
+            .filter(|message| message.message_type == "user")
+            .map(|message| {
+                message.content.as_ref().unwrap()[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(user_texts.len(), 3, "prompt + two system-reminder notices");
+        assert!(user_texts[0].starts_with("Read src/math.js"));
+        assert!(user_texts[1].starts_with("<system-reminder>\nToday's date"));
+        assert!(user_texts[2].starts_with("<system-reminder>\nAuto permission mode"));
     }
 }

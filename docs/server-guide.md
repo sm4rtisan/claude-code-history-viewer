@@ -1,6 +1,6 @@
 # Server Mode Guide
 
-Run Claude Code History Viewer as a web server — access your conversation history from any browser, anywhere.
+Run Omnilogue (formerly Claude Code History Viewer) as a web server — access your conversation history from any browser, anywhere.
 
 **Languages**: [English](server-guide.md) | [한국어](server-guide.ko.md)
 
@@ -67,6 +67,14 @@ cd claude-code-history-viewer
 just setup
 just serve-build-run
 ```
+
+On Windows, download `cchv-server-windows-x64.zip` from the [latest release](https://github.com/jhlee0409/omnilogue/releases/latest), extract `cchv-server.exe`, and run it from a terminal in that folder:
+
+```powershell
+.\cchv-server.exe --serve
+```
+
+Windows may ask whether to allow the server through the firewall; allow it on private networks only if other devices should reach it. The archive's checksum is in `CHECKSUMS.sha256` on the same release.
 
 You'll see output like:
 

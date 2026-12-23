@@ -12,17 +12,18 @@
 //! originating file(s), purely for display — nothing here reads or writes
 //! anything on disk beyond the existing `.jsonl` files.
 
+use super::index_cache::IndexCache;
+use aho_corasick::AhoCorasick;
+use lru::LruCache;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
+use std::sync::{Arc, LazyLock, Mutex};
 
-use once_cell::sync::Lazy;
 use rayon::prelude::*;
 
-use crate::commands::stats::session_files;
+use crate::commands::stats::session_files::{self, FileVersion};
 
 /// A regular `.jsonl` file in the project directory: never a symlink, so a
 /// planted link can't pull a file outside the project root into chain scans,
@@ -38,52 +39,34 @@ fn is_regular_jsonl(path: &Path) -> bool {
 /// Claude Code conversation should ever chain this deep.
 const MAX_CHAIN_HOPS: usize = 50;
 
-/// A cheap fingerprint that changes when a session file is appended or
-/// replaced. The directory snapshot below also notices new/deleted candidate
-/// files, which matters when an orphaned boundary is completed later.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileSignature {
-    len: u64,
-    modified: Option<SystemTime>,
+// The no-boundary case requires no directory scan. Cache it per *file*
+// (including negative answers), separately from cross-file relationships.
+type BoundaryCache = LruCache<FileVersion, Option<String>>;
+static BOUNDARIES: LazyLock<Mutex<BoundaryCache>> = LazyLock::new(|| {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(16_384).expect("nonzero capacity"),
+    ))
+});
+
+type Snapshot = Vec<(PathBuf, Option<FileVersion>)>;
+type BranchPoints = Vec<(String, bool)>;
+
+#[derive(Default)]
+struct ChainIndex {
+    snapshot: Snapshot,
+    // Only the small set of dangling references needs an owner lookup.
+    targets: HashSet<String>,
+    // For each version scanned against exactly these targets, store the
+    // targets it owns and whether it continued after each. Includes misses.
+    matches: HashMap<FileVersion, BranchPoints>,
+    parents: HashMap<PathBuf, PathBuf>,
+    superseded: HashSet<PathBuf>,
 }
 
-type ProjectSnapshot = Vec<(PathBuf, FileSignature)>;
-
-#[derive(Clone)]
-struct CachedChain {
-    project_snapshot: ProjectSnapshot,
-    chain: Vec<PathBuf>,
-}
-
-/// Resolved chains are cheap to recompute but not free (each hop scans every
-/// `.jsonl` file in the project directory once), and the same session is
-/// re-resolved on every pagination page as the user scrolls. Cache for the
-/// life of the process, keyed by the leaf (most recent) session file path, but
-/// invalidate it whenever any candidate file changes.
-static SESSION_CHAIN_CACHE: Lazy<Mutex<HashMap<String, CachedChain>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-
-fn file_signature(path: &Path) -> Option<FileSignature> {
-    let metadata = fs::metadata(path).ok()?;
-    Some(FileSignature {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
-    })
-}
-
-fn project_snapshot(project_dir: &Path) -> Option<ProjectSnapshot> {
-    let mut snapshot = Vec::new();
-    for entry in fs::read_dir(project_dir).ok()? {
-        let entry = entry.ok()?;
-        let path = entry.path();
-        if !is_regular_jsonl(&path) {
-            continue;
-        }
-        snapshot.push((path.clone(), file_signature(&path)?));
-    }
-    snapshot.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    Some(snapshot)
-}
+// Each source contributes a path, a signature, and any matching references.
+type ProjectCache = IndexCache<PathBuf, Arc<ChainIndex>>;
+static PROJECTS: LazyLock<Mutex<ProjectCache>> =
+    LazyLock::new(|| Mutex::new(IndexCache::new(16, 32_768)));
 
 #[derive(serde::Deserialize)]
 struct BoundaryClassifier {
@@ -97,211 +80,246 @@ struct BoundaryClassifier {
     is_sidechain: Option<bool>,
 }
 
-/// Scan a session file for the first `compact_boundary` event whose
-/// `logicalParentUuid` is NOT among this file's own message uuids. That
-/// absence is exactly what marks "this file's history starts abruptly here;
-/// the messages before it live in a different file."
 #[allow(unsafe_code)]
-fn find_dangling_parent_uuid(path: &Path) -> Option<String> {
-    {
-        let file = session_files::open_regular_file(path).ok()?;
-        let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-        memchr::memmem::find(&map, b"compact_boundary")?;
+fn scan<T>(
+    path: &Path,
+    version: Option<FileVersion>,
+    root: Option<&Path>,
+    read: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    let file = match root {
+        Some(root) => session_files::open_session_file(path, root).ok()?.0,
+        None => session_files::open_history_file(path).ok()?,
+    };
+    // SAFETY: this is a read-only, short-lived view of a regular append-only
+    // session. Do not publish a result for an older version after a change.
+    let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    let result = read(&data);
+    (version.is_none() || FileVersion::current(&file) == version).then_some(result)
+}
+
+fn records(data: &[u8]) -> impl Iterator<Item = BoundaryClassifier> + '_ {
+    data.split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+
+// An error denotes a failed read. Never cache that as a missing boundary.
+fn dangling_parent(
+    path: &Path,
+    version: Option<FileVersion>,
+    root: Option<&Path>,
+) -> Result<Option<String>, ()> {
+    if let Some(version) = version {
+        if let Some(parent) = BOUNDARIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&version)
+            .cloned()
+        {
+            return Ok(parent);
+        }
     }
-    let file = session_files::open_regular_file(path).ok()?;
-    let reader = BufReader::new(file);
-
-    let mut own_uuids: HashSet<String> = HashSet::new();
-    let mut boundary_parents: Vec<String> = Vec::new();
-
-    for line in reader.lines() {
-        let Ok(line) = line else { continue };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<BoundaryClassifier>(trimmed) else {
-            continue;
-        };
-        if let Some(uuid) = entry.uuid {
-            own_uuids.insert(uuid);
-        }
-        if entry.message_type == "system" && entry.subtype.as_deref() == Some("compact_boundary") {
-            if let Some(parent) = entry.logical_parent_uuid {
-                boundary_parents.push(parent);
+    let parent = scan(path, version, root, |data| {
+        memchr::memmem::find(data, b"compact_boundary")?;
+        let mut own = HashSet::new();
+        let mut references = Vec::new();
+        for entry in records(data) {
+            if let Some(uuid) = entry.uuid {
+                own.insert(uuid);
+            }
+            if entry.message_type == "system"
+                && entry.subtype.as_deref() == Some("compact_boundary")
+            {
+                if let Some(parent) = entry.logical_parent_uuid {
+                    references.push(parent);
+                }
             }
         }
+        references.into_iter().find(|uuid| !own.contains(uuid))
+    })
+    .ok_or(())?;
+    if let Some(version) = version.filter(|_| parent.as_ref().is_none_or(|id| id.len() <= 256)) {
+        BOUNDARIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(version, parent.clone());
     }
-
-    boundary_parents
-        .into_iter()
-        .find(|parent| !own_uuids.contains(parent))
+    Ok(parent)
 }
 
-/// Fast (non-JSON-parsing) check for whether `path` contains a message with
-/// the given `uuid`. A plain substring search is sufficient: uuids are random
-/// v4 strings, so an accidental match elsewhere in the file is not a realistic
-/// concern, and this avoids parsing every line of every candidate file.
-fn file_contains_uuid(path: &Path, target_uuid: &str) -> bool {
-    let Ok(content) = fs::read(path) else {
-        return false;
-    };
-    let needle = format!("\"uuid\":\"{target_uuid}\"");
-    memchr::memmem::find(&content, needle.as_bytes()).is_some()
-}
-
-/// Search the (flat) project directory for a session file containing a
-/// message with `target_uuid`, skipping anything in `skip`. Only looks at the
-/// project root, not `subagents/` or other nested dirs — a session chain's
-/// predecessor is always another top-level session file.
-fn find_file_containing_uuid(
-    project_dir: &Path,
-    target_uuid: &str,
-    skip: &HashSet<PathBuf>,
-) -> Option<PathBuf> {
-    let entries = fs::read_dir(project_dir).ok()?;
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if !is_regular_jsonl(&path) {
-            continue;
-        }
-        if skip.contains(&path) {
-            continue;
-        }
-        if file_contains_uuid(&path, target_uuid) {
-            return Some(path);
-        }
+// Look for all references in one pass per candidate, not one pass per
+// missing parent. The byte matcher only rejects files. The final decision
+// always uses top-level JSON fields and tolerates whitespace and escapes.
+fn branch_points(
+    data: &[u8],
+    targets: &HashSet<String>,
+    matcher: Option<&AhoCorasick>,
+) -> BranchPoints {
+    if matcher.is_some_and(|m| !m.is_match(data)) {
+        return vec![];
     }
-    None
-}
-
-/// Whether the predecessor kept producing main-conversation turns after the
-/// UUID referenced by a continuation boundary. A true result means the newer
-/// file is a branch from the predecessor, not a replacement for it.
-fn has_main_conversation_after_uuid(path: &Path, target_uuid: &str) -> bool {
-    let Ok(file) = session_files::open_regular_file(path) else {
-        return false;
-    };
-    let reader = BufReader::new(file);
-    let mut found_target = false;
-
-    for line in reader.lines() {
-        let Ok(line) = line else { continue };
-        let Ok(entry) = serde_json::from_str::<BoundaryClassifier>(line.trim()) else {
-            continue;
-        };
-
-        if found_target
-            && !entry.is_sidechain.unwrap_or(false)
+    let mut positions = HashMap::new();
+    let mut last_turn = 0;
+    for (i, entry) in records(data).enumerate() {
+        if !entry.is_sidechain.unwrap_or(false)
             && matches!(entry.message_type.as_str(), "user" | "assistant")
         {
-            return true;
+            last_turn = i;
         }
-
-        if entry.uuid.as_deref() == Some(target_uuid) {
-            found_target = true;
+        if let Some(uuid) = entry.uuid.filter(|uuid| targets.contains(uuid)) {
+            positions.entry(uuid).or_insert(i);
         }
     }
-
-    false
+    positions
+        .into_iter()
+        .map(|(uuid, i)| (uuid, last_turn > i))
+        .collect()
 }
 
-/// Resolve the full chain of session files that make up one logical
-/// conversation, oldest first, ending with `session_path` itself. For a
-/// session with no cross-file continuation this is just `[session_path]`.
-pub fn resolve_session_chain(session_path: &Path) -> Vec<PathBuf> {
-    let key = session_path.to_string_lossy().to_string();
-    let cached_snapshot = session_path.parent().and_then(project_snapshot);
-    if let Some(snapshot) = cached_snapshot.as_ref() {
-        if let Some(cached) = SESSION_CHAIN_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-        {
-            if cached.project_snapshot == *snapshot {
-                return cached.chain.clone();
-            }
-        }
-    }
-
-    let mut chain: Vec<PathBuf> = vec![session_path.to_path_buf()];
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    visited.insert(session_path.to_path_buf());
-
-    let mut current = session_path.to_path_buf();
-    for _ in 0..MAX_CHAIN_HOPS {
-        let Some(parent_uuid) = find_dangling_parent_uuid(&current) else {
-            break;
-        };
-        let Some(project_dir) = current.parent() else {
-            break;
-        };
-        let Some(predecessor) = find_file_containing_uuid(project_dir, &parent_uuid, &visited)
-        else {
-            break;
-        };
-        chain.insert(0, predecessor.clone());
-        visited.insert(predecessor.clone());
-        current = predecessor;
-    }
-
-    if let Some(snapshot) = session_path.parent().and_then(project_snapshot) {
-        SESSION_CHAIN_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                key,
-                CachedChain {
-                    project_snapshot: snapshot,
-                    chain: chain.clone(),
-                },
-            );
-    }
-
-    chain
-}
-
-/// Every file in `project_root` whose direct continuations already cover its
-/// conversation history. Multiple children can share the same predecessor
-/// without making that predecessor useful as a separate session-list entry.
-/// It remains visible only when it kept receiving main-conversation turns
-/// after at least one referenced branch point.
-pub fn superseded_chain_paths(project_root: &Path) -> HashSet<PathBuf> {
-    let mut referenced_branch_points: HashMap<PathBuf, HashSet<String>> = HashMap::new();
-    let Ok(entries) = fs::read_dir(project_root) else {
-        return HashSet::new();
+fn project_index(root: &Path) -> Arc<ChainIndex> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Arc::default();
     };
-
-    let paths: Vec<PathBuf> = entries
+    let mut snapshot = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| is_regular_jsonl(path))
-        .collect();
-    let dangling: Vec<(PathBuf, String)> = paths
-        .into_par_iter()
-        .filter_map(|path| find_dangling_parent_uuid(&path).map(|uuid| (path, uuid)))
-        .collect();
-
-    for (path, parent_uuid) in dangling {
-        let skip = HashSet::from([path]);
-        let Some(predecessor) = find_file_containing_uuid(project_root, &parent_uuid, &skip) else {
-            continue;
-        };
-        referenced_branch_points
-            .entry(predecessor)
-            .or_default()
-            .insert(parent_uuid);
-    }
-
-    referenced_branch_points
-        .into_iter()
-        .filter_map(|(predecessor, parent_uuids)| {
-            (!parent_uuids
-                .iter()
-                .any(|parent_uuid| has_main_conversation_after_uuid(&predecessor, parent_uuid)))
-            .then_some(predecessor)
+        .map(|path| {
+            let version = FileVersion::at(&path);
+            (path, version)
         })
-        .collect()
+        .collect::<Snapshot>();
+    snapshot.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+
+    let previous = PROJECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        .cloned();
+    if let Some(old) = &previous {
+        if old.snapshot == snapshot {
+            return old.clone();
+        }
+    }
+    // All entries here are direct children. Resolve their common folder once,
+    // then validate each opened file against this same canonical root.
+    let Ok(canonical_root) = root.canonicalize() else {
+        return Arc::default();
+    };
+    let references: Vec<_> = snapshot
+        .par_iter()
+        .map(|(path, version)| dangling_parent(path, *version, Some(&canonical_root)))
+        .collect();
+    let targets: HashSet<_> = references.iter().flatten().flatten().cloned().collect();
+    let mut cacheable = references.iter().all(Result::is_ok)
+        && snapshot.iter().all(|(_, v)| v.is_some())
+        && targets.iter().all(|id| id.len() <= 256);
+    let mut index = ChainIndex {
+        snapshot,
+        targets,
+        ..ChainIndex::default()
+    };
+
+    if !index.targets.is_empty() {
+        let same_targets = previous.as_ref().filter(|old| old.targets == index.targets);
+        // A UUID can itself be escaped in JSON. Include Unicode escapes
+        // in the filter, and bypass it for nonstandard IDs.
+        let matcher = index
+            .targets
+            .iter()
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .then(|| AhoCorasick::new(index.targets.iter().map(String::as_str).chain([r"\u"])).ok())
+            .flatten();
+        let hits: Vec<_> = index
+            .snapshot
+            .par_iter()
+            .map(|(path, version)| {
+                if let Some(found) = version.and_then(|v| same_targets?.matches.get(&v)) {
+                    return Some(found.clone());
+                }
+                scan(path, *version, Some(&canonical_root), |data| {
+                    branch_points(data, &index.targets, matcher.as_ref())
+                })
+            })
+            .collect();
+
+        let mut owners = HashMap::new();
+        for ((path, version), hits) in index.snapshot.iter().zip(hits) {
+            let Some(found) = hits else {
+                cacheable = false;
+                continue;
+            };
+            for (uuid, continued) in &found {
+                owners.entry(uuid.clone()).or_insert((path, *continued));
+            }
+            if let Some(v) = version {
+                index.matches.insert(*v, found);
+            }
+        }
+        let mut active = HashSet::new();
+        for ((child, _), reference) in index.snapshot.iter().zip(references) {
+            let Some((parent, continued)) =
+                reference.ok().flatten().and_then(|uuid| owners.get(&uuid))
+            else {
+                continue;
+            };
+            index.parents.insert(child.clone(), (*parent).clone());
+            if *continued {
+                active.insert(*parent);
+            }
+        }
+        index.superseded = index
+            .parents
+            .values()
+            .filter(|p| !active.contains(p))
+            .cloned()
+            .collect();
+    }
+    let index = Arc::new(index);
+    if cacheable {
+        PROJECTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(root.to_path_buf(), index.clone(), index.snapshot.len());
+    }
+    index
+}
+
+/// Resolve history oldest first. Ordinary session opens never enumerate
+/// siblings. A dangling parent requires a fresh directory snapshot because
+/// a missing predecessor may have appeared since the last lookup.
+pub fn resolve_session_chain(session_path: &Path) -> Vec<PathBuf> {
+    let mut chain = vec![session_path.to_path_buf()];
+    let Some(root) = session_path.parent() else {
+        return chain;
+    };
+    if dangling_parent(session_path, FileVersion::at(session_path), None)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return chain;
+    }
+    let index = project_index(root);
+    let mut current = session_path;
+    for _ in 0..MAX_CHAIN_HOPS {
+        let Some(parent) = index.parents.get(current) else {
+            break;
+        };
+        if chain.contains(parent) {
+            break;
+        }
+        chain.push(parent.clone());
+        current = parent;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Hide a predecessor only if it stopped receiving main-conversation
+/// turns after every referenced branch point.
+pub fn superseded_chain_paths(project_root: &Path) -> HashSet<PathBuf> {
+    project_index(project_root).superseded.clone()
 }
 
 #[cfg(test)]
@@ -313,6 +331,45 @@ mod tests {
         let path = dir.path().join(name);
         fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn matches_only_the_top_level_uuid_and_tracks_project_changes() {
+        let dir = TempDir::new().unwrap();
+        let older = write_file(
+            &dir,
+            "a.jsonl",
+            "{\"type\":\"user\",\"sessionId\":\"s\",\"uuid\" : \"first\"}\n",
+        );
+        let child = write_file(&dir, "c.jsonl", concat!(
+            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"boundary\",\"logicalParentUuid\":\"first\"}\n",
+            "{\"type\":\"user\",\"sessionId\":\"s\",\"uuid\":\"second\"}\n"));
+        assert_eq!(
+            superseded_chain_paths(dir.path()),
+            HashSet::from([older.clone()])
+        );
+        assert_eq!(
+            resolve_session_chain(&child),
+            vec![older.clone(), child.clone()]
+        );
+        let path = child.to_string_lossy().into_owned();
+        let offset =
+            super::super::load::get_session_message_offset(path, "first".into(), Some(true));
+        assert_eq!(offset.unwrap(), Some(1));
+
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(&older).unwrap();
+        writeln!(file, r#"{{"type":"assistant","uuid":"continues"}}"#).unwrap();
+        drop(file);
+        assert!(superseded_chain_paths(dir.path()).is_empty());
+        fs::remove_file(&older).unwrap();
+        write_file(
+            &dir,
+            "b.jsonl",
+            r#"{"type":"user","uuid":"other","message":{"uuid":"first"}}"#,
+        );
+        assert_eq!(resolve_session_chain(&child), vec![child]);
+        assert!(superseded_chain_paths(dir.path()).is_empty());
     }
 
     #[test]
@@ -355,6 +412,32 @@ mod tests {
         assert_eq!(resolve_session_chain(&newer), vec![newer.clone()]);
         let superseded = superseded_chain_paths(dir.path());
         assert!(superseded.is_empty(), "got {superseded:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_root_keeps_the_callers_chain_paths() {
+        let project = TempDir::new().unwrap();
+        let aliases = TempDir::new().unwrap();
+        let root = aliases.path().join("linked-project");
+        std::os::unix::fs::symlink(project.path(), &root).unwrap();
+        write_file(
+            &project,
+            "first.jsonl",
+            r#"{"type":"user","uuid":"earlier"}"#,
+        );
+        write_file(
+            &project,
+            "second.jsonl",
+            r#"{"type":"system","subtype":"compact_boundary","logicalParentUuid":"earlier"}"#,
+        );
+        let first = root.join("first.jsonl");
+        let second = root.join("second.jsonl");
+        assert_eq!(
+            superseded_chain_paths(&root),
+            HashSet::from([first.clone()])
+        );
+        assert_eq!(resolve_session_chain(&second), vec![first, second]);
     }
 
     #[test]

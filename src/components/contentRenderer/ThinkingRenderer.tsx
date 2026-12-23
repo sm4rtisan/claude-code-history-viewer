@@ -1,3 +1,5 @@
+import { useId } from "react";
+import { Button } from "@/components/ui/button";
 import { useEffect, memo } from "react";
 import { Bot, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -15,6 +17,20 @@ type Props = {
   index?: number;
 };
 
+/**
+ * The collapsed header's one-line preview as plain text: Gemini thoughts
+ * open with a `**Subject**` line, which showed its asterisks. Code spans
+ * keep their text as written (`__init__` stays), only their backticks go.
+ */
+function previewText(line: string): string {
+  const code: string[] = [];
+  return line
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/`([^`]+)`/g, (_, span: string) => `\uE000${code.push(span) - 1}\uE000`)
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/\uE000(\d+)\uE000/g, (_, index: string) => code[Number(index)] ?? "");
+}
+
 export const ThinkingRenderer = memo(function ThinkingRenderer({
   thinking,
   searchQuery,
@@ -22,6 +38,7 @@ export const ThinkingRenderer = memo(function ThinkingRenderer({
   currentMatchIndex = 0,
   index = 0,
 }: Props) {
+  const isExpandedContentId = useId();
   const { t } = useTranslation();
   const [isExpanded, setIsExpanded] = useCaptureExpandState(`thinking-${index}`, false);
 
@@ -34,21 +51,22 @@ export const ThinkingRenderer = memo(function ThinkingRenderer({
 
   if (!thinking) return null;
 
-  const firstLine = thinking.split("\n")[0]?.slice(0, 100) || "";
-  const hasMore = thinking.length > firstLine.length || thinking.includes("\n");
+  const rawFirstLine = thinking.split("\n")[0] ?? "";
+  const firstLine = previewText(rawFirstLine).slice(0, 100);
+  const hasMore = rawFirstLine.length > 100 || thinking.includes("\n");
 
   return (
     <div className={cn("bg-thinking border border-thinking-border mt-2 overflow-hidden", layout.rounded)}>
-      <button
+      <Button aria-expanded={isExpanded} aria-controls={isExpandedContentId} variant="ghost" size="sm"
         type="button"
         onClick={() => setIsExpanded(prev => !prev)}
-        className={cn(
+        className={cn("h-auto whitespace-normal justify-start font-normal", cn(
           "w-full flex items-center text-left",
           layout.headerPadding,
           layout.headerHeight,
           layout.iconGap,
           "hover:bg-thinking/80 transition-colors"
-        )}
+        ))}
       >
         <ChevronRight
           className={cn(
@@ -67,9 +85,9 @@ export const ThinkingRenderer = memo(function ThinkingRenderer({
             {hasMore && "..."}
           </span>
         )}
-      </button>
+      </Button>
 
-      {isExpanded && (
+      <div id={isExpandedContentId} hidden={!isExpanded}>{isExpanded && (
         <div className={layout.contentPadding}>
           <div className={cn(layout.bodyText, "text-thinking-foreground whitespace-pre-wrap")}>
             {searchQuery ? (
@@ -84,7 +102,7 @@ export const ThinkingRenderer = memo(function ThinkingRenderer({
             )}
           </div>
         </div>
-      )}
+      )}</div>
     </div>
   );
 });

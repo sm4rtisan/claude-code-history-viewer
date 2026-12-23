@@ -1,12 +1,12 @@
 [package]
 name = "claude-code-history-viewer"
-version = "1.32.2"
+version = "2.2.6"
 description = "Claude Code 대화 기록을 탐색하고 분석하는 데스크톱 애플리케이션"
 authors = ["JaeHyeok Lee"]
 license = "MIT"
-repository = "https://github.com/jhlee0409/claude-code-history-viewer"
+repository = "https://github.com/jhlee0409/omnilogue"
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.89"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -16,20 +16,23 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-webui-server = ["dep:axum", "dep:tower-http", "dep:tower", "dep:tokio", "dep:tokio-stream", "dep:rust-embed", "dep:mime_guess", "dep:argon2"]
+webui-server = ["dep:axum", "dep:tower-http", "dep:tower", "tokio/rt-multi-thread", "tokio/macros", "tokio/signal", "dep:tokio-stream", "dep:rust-embed", "dep:mime_guess", "dep:argon2"]
 
 [build-dependencies]
 tauri-build = { version = "2.6.2", features = [] }
 
 [dependencies]
 serde_json = "1.0"
+sha2 = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.11.2", features = [] }
 tauri-plugin-log = "2.9.0"
 tauri-plugin-dialog = "2.7.1"
 tauri-plugin-store = "2.4.3"
-tauri-plugin-updater = "2.10.1"
+# The release manifest offers a raw NSIS installer/AppImage and a macOS tarball.
+# Do not enable the optional Windows ZIP extraction dependency.
+tauri-plugin-updater = { version = "2.10.1", default-features = false, features = ["rustls-tls"] }
 tauri-plugin-process = "2.3.1"
 tauri-plugin-opener = "2.5.4"
 tauri-plugin-os = "2.3.2"
@@ -50,26 +53,52 @@ urlencoding = "2.1"
 tempfile = "3.24.0"
 trash = "5.2"
 regex = "1.11"
-lazy_static = "1.5"
-once_cell = "1.19"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.42", features = ["bundled"] }
 zstd = "0.13"
-notify = { version = "7.0", default-features = false, features = ["macos_fsevent"] }
-notify-debouncer-mini = "0.5"
+# macOS can register every root in one FSEvents stream. 8.2.2 propagates startup errors.
+notify = { version = "8.2.2", default-features = false, features = ["macos_fsevent"] }
+notify-debouncer-mini = "0.7"
+# claude.ai account exports are read in place from the downloaded zip.
+zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Tauri already uses Tokio. Project scans share an asynchronous admission
+# limit across desktop windows. Only the server needs signal handling.
+tokio = { version = "1.0", features = ["sync", "time"] }
 
 # WebUI server mode (optional)
 argon2 = { version = "0.5", optional = true }
 axum = { version = "0.8", optional = true, features = ["json", "query", "tokio"] }
 tower-http = { version = "0.6", optional = true, features = ["cors", "fs", "trace"] }
 tower = { version = "0.5", optional = true, features = ["util"] }
-tokio = { version = "1.0", optional = true, features = ["rt-multi-thread", "macros", "signal", "sync"] }
 tokio-stream = { version = "0.1", optional = true, features = ["sync"] }
 rust-embed = { version = "8", optional = true }
 mime_guess = { version = "2", optional = true }
 comrak = { version = "0.49.0", default-features = false }
 
+# Window state (T11b): orders the window's first show after the restored
+# frame on the main queue. Already in the tree through tao; no new crate.
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+
+# History files are opened without following a symlink and without blocking
+# on a FIFO, and the opened handle's path is checked (`O_NOFOLLOW`,
+# `O_NONBLOCK`, `F_GETPATH`; commands/stats/session_files.rs). Already in the
+# tree through tempfile; no new crate.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+# Inside the Flatpak sandbox a deleted session goes to the trash through
+# GIO, which uses the Trash portal there (commands/session/delete.rs).
+# Already in the tree through tauri's GTK stack; no new crate.
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = "0.18"
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+# A history file's identity is read from its handle
+# (`GetFileInformationByHandle`; commands/stats/session_files.rs), which std
+# does not expose on stable. Already in the tree; no new crate.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 # Core testing utilities
@@ -81,6 +110,10 @@ criterion = { version = "0.5", features = ["html_reports"] }
 
 # Property-based testing (QuickCheck-style)
 proptest = "1.4"
+
+# The native menu's accelerator parser (already in the tree via tauri), so
+# the manifest's shortcuts are checked as the menu will parse them.
+muda = { version = "0.19", default-features = false }
 
 # Parameterized tests & fixtures
 rstest = "0.18"
@@ -100,7 +133,6 @@ fake = { version = "2.9", features = ["derive"] }
 
 # Test utilities
 test-case = "3.3"
-once_cell = "1.19"
 serial_test = "3.2"
 
 # Async testing utilities

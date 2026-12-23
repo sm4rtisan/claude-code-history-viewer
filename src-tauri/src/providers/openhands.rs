@@ -17,10 +17,13 @@
 //! Scope: this targets classic `OpenHands` 0.x (`openhands/events`); the newer V1
 //! `software-agent-sdk` uses a different, cwd-relative layout and is not covered.
 
+use crate::commands::session::SearchFilters;
+use crate::commands::stats::session_files::{read_history_bytes, FileVersion, RecordFolder};
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::ProviderInfo;
-use crate::utils::{build_provider_message, search_json_value_case_insensitive};
+use crate::utils::build_provider_message;
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,6 +77,12 @@ fn session_ids(sessions: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Identity of the single synthetic project — shared by scan and search so
+/// search hits group under the scanned project (#672).
+fn project_path() -> String {
+    format!("{SCHEME}{PROJECT_KEY}")
+}
+
 /// One synthetic project holding every `OpenHands` conversation.
 pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
     let Some(dir) = sessions_dir() else {
@@ -95,7 +104,7 @@ pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
     }
     Ok(vec![ClaudeProject {
         name: "OpenHands".to_string(),
-        path: format!("{SCHEME}{PROJECT_KEY}"),
+        path: project_path(),
         actual_path: "OpenHands".to_string(),
         session_count: ids.len(),
         message_count,
@@ -123,7 +132,9 @@ pub fn load_sessions(
         if files.is_empty() {
             continue;
         }
-        let (summary, first_ts, last_ts, has_tool_use) = session_overview(&files);
+        // Fingerprint the files themselves: old events can be edited without
+        // changing the directory or its newest timestamp.
+        let (summary, first_ts, last_ts, has_tool_use) = listed_overview(&events, &files);
         let title = read_metadata_title(&session_dir);
         let mtime = dir_mtime_rfc3339(&session_dir);
         let first = first_ts.unwrap_or_else(|| mtime.clone());
@@ -153,58 +164,131 @@ pub fn load_sessions(
     Ok(sessions)
 }
 
-/// Load messages for one `OpenHands` conversation (`openhands://<sid>`).
+pub(super) fn event_directory(session_path: &str) -> Option<PathBuf> {
+    events_dir_for(session_path.strip_prefix(SCHEME).unwrap_or(session_path)).ok()
+}
+
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    use super::message_source::{Layout, Version};
+    let events = event_directory(session_path)?;
+    let directory = FileVersion::directory(&events);
+    let (files, complete) = listed_event_files(&events);
+    if !complete {
+        return None;
+    }
+    match directory {
+        Some(stamp) => Version::tree(files, Layout::OpenHands, vec![(events, stamp)]),
+        None => Version::files(files),
+    }
+}
+
+/// Load the events of one local conversation.
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     let sid = session_path.strip_prefix(SCHEME).unwrap_or(session_path);
     let events = events_dir_for(sid)?;
-    let mut messages = Vec::new();
-    for (idx, path) in event_files(&events).into_iter().enumerate() {
-        let Ok(data) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(event) = serde_json::from_str::<Value>(&data) else {
-            continue;
-        };
-        if let Some(msg) = convert_event(&event, sid, idx) {
-            messages.push(msg);
-        }
-    }
-    Ok(messages)
+    let files = event_files(&events);
+    Ok(read_events(
+        session_path,
+        &events,
+        files.par_iter().map(|p| (p.as_path(), None)),
+    )
+    .0)
+}
+
+// Each event opens a different file in the same directory. Limit parallel
+// work per directory so large sessions don't contend on a single folder.
+const EVENT_READERS: usize = 4;
+
+pub(super) fn read_events<'a>(
+    session_path: &str,
+    events: &Path,
+    files: impl IndexedParallelIterator<Item = (&'a Path, Option<FileVersion>)>,
+) -> (Vec<ClaudeMessage>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Ok(folder) = RecordFolder::open(events) else {
+        return (Vec::new(), false);
+    };
+    let complete = AtomicBool::new(true);
+    let sid = session_path.strip_prefix(SCHEME).unwrap_or(session_path);
+    // Enumerate before filtering so a damaged record cannot change
+    // fallback ids. A failed read must not publish a partial transcript.
+    let min_len = (files.len() / EVENT_READERS).max(32);
+    let rows = files
+        .with_min_len(min_len)
+        .enumerate()
+        .filter_map(|(idx, (path, stamp))| {
+            let data = folder
+                .read_versioned(path, stamp)
+                .inspect_err(|_| complete.store(false, Ordering::Relaxed))
+                .ok()?;
+            let event = serde_json::from_slice(&data).ok()?;
+            convert_event(&event, sid, idx)
+        })
+        .collect();
+    (rows, complete.into_inner())
 }
 
 /// Search across all `OpenHands` conversations.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_with_filters(
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     let Some(dir) = sessions_dir() else {
-        return Ok(vec![]);
+        return vec![];
     };
+    let project_path = project_path();
+    if limit == 0 || !filters.matches_project(Some(&project_path), Some("OpenHands")) {
+        return vec![];
+    }
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
     for sid in session_ids(&dir) {
+        if !filters.matches_session(&sid) {
+            continue;
+        }
         let events = dir.join(&sid).join("events");
-        for (idx, path) in event_files(&events).into_iter().enumerate() {
-            if results.len() >= limit {
-                return Ok(results);
+        let Ok(folder) = RecordFolder::open(&events) else {
+            continue;
+        };
+        // Bound speculative reads and retained hits. The original numeric
+        // order and index (including any unreadable files) determine ids.
+        const BATCH: usize = 256;
+        for (batch, files) in event_files(&events).chunks(BATCH).enumerate() {
+            let hits: Vec<_> = files
+                .par_iter()
+                .with_min_len((files.len() / EVENT_READERS).max(16))
+                .enumerate()
+                .filter_map(|(i, path)| {
+                    let data = folder.read(path).ok()?;
+                    let event = serde_json::from_slice::<Value>(&data).ok()?;
+                    let msg = convert_event(&event, &sid, batch * BATCH + i)?;
+                    (filters.matches_message(&msg)
+                        && msg.content.as_ref().is_some_and(|c| {
+                            super::result_evidence::content_matches(c, &query_lower)
+                        }))
+                    .then_some(msg)
+                })
+                .collect();
+            for mut msg in hits.into_iter().take(limit - results.len()) {
+                msg.project_name = Some("OpenHands".to_string());
+                msg.project_path = Some(project_path.clone());
+                results.push(msg);
             }
-            let Ok(data) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(event) = serde_json::from_str::<Value>(&data) else {
-                continue;
-            };
-            if let Some(mut msg) = convert_event(&event, &sid, idx) {
-                let matched = msg
-                    .content
-                    .as_ref()
-                    .map(|c| search_json_value_case_insensitive(c, &query_lower))
-                    .unwrap_or(false);
-                if matched {
-                    msg.project_name = Some("OpenHands".to_string());
-                    results.push(msg);
-                }
+            if results.len() == limit {
+                return results;
             }
         }
     }
-    Ok(results)
+    results
 }
 
 // ============================================================================
@@ -213,11 +297,16 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
 
 /// `events/<N>.json` files sorted by their integer id.
 fn event_files(events: &Path) -> Vec<PathBuf> {
+    listed_event_files(events).0
+}
+
+fn listed_event_files(events: &Path) -> (Vec<PathBuf>, bool) {
+    let mut complete = true;
     let mut files: Vec<(i64, PathBuf)> = WalkDir::new(events)
         .min_depth(1)
         .max_depth(1)
         .into_iter()
-        .filter_map(Result::ok)
+        .filter_map(|entry| entry.inspect_err(|_| complete = false).ok())
         .filter(|e| !e.path_is_symlink())
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| {
@@ -230,7 +319,7 @@ fn event_files(events: &Path) -> Vec<PathBuf> {
         })
         .collect();
     files.sort_by_key(|(n, _)| *n);
-    files.into_iter().map(|(_, p)| p).collect()
+    (files.into_iter().map(|(_, p)| p).collect(), complete)
 }
 
 fn events_dir_for(sid: &str) -> Result<PathBuf, String> {
@@ -329,18 +418,20 @@ fn convert_event(event: &Value, sid: &str, idx: usize) -> Option<ClaudeMessage> 
             .map(ToString::to_string)
             .unwrap_or_default();
         let is_error = event.get("observation").and_then(Value::as_str) == Some("error");
+        let mut result = json!({
+            "type":"tool_result", "tool_use_id":tool_use_id,
+            "content":content, "is_error":is_error, "is_error_source":"derived"
+        });
+        if let Some(extras) = event.get("extras") {
+            super::result_evidence::attach(&mut result, extras, &uuid, sid, 0);
+        }
         Some(make_msg(
             PROVIDER,
             uuid,
             sid,
             timestamp,
             "user",
-            vec![json!({
-                "type": "tool_result",
-                "tool_use_id": tool_use_id,
-                "content": content,
-                "is_error": is_error
-            })],
+            vec![result],
         ))
     } else {
         None
@@ -367,17 +458,55 @@ fn make_msg(
     )
 }
 
-/// `(summary, first_ts, last_ts, has_tool_use)` over a session's event files.
-fn session_overview(files: &[PathBuf]) -> (Option<String>, Option<String>, Option<String>, bool) {
+type Overview = (Option<String>, Option<String>, Option<String>, bool);
+
+fn listed_overview(events: &Path, files: &[PathBuf]) -> Overview {
+    let complete = std::sync::atomic::AtomicBool::new(true);
+    super::summary_cache::read(
+        PROVIDER,
+        events,
+        || {
+            if !complete.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            super::message_source::Version::files(files.to_vec())
+        },
+        || {
+            // Ordered chunks preserve the earliest user prompt and timestamps
+            // even when later events finish reading first.
+            let folder = RecordFolder::open(events).ok()?;
+            let mut result = Overview::default();
+            let parts: Vec<_> = files
+                .par_chunks(files.len().div_ceil(EVENT_READERS).max(64))
+                .map(|chunk| session_overview(&folder, chunk, &complete))
+                .collect();
+            for (summary, first, last, tool_use) in parts {
+                result.0 = result.0.or(summary);
+                result.1 = result.1.or(first);
+                result.2 = last.or(result.2);
+                result.3 |= tool_use;
+            }
+            Some(result)
+        },
+    )
+    .unwrap_or_default()
+}
+
+fn session_overview(
+    folder: &RecordFolder<'_>,
+    files: &[PathBuf],
+    complete: &std::sync::atomic::AtomicBool,
+) -> Overview {
     let mut summary = None;
     let mut first_ts = None;
     let mut last_ts = None;
     let mut has_tool_use = false;
     for path in files {
-        let Ok(data) = fs::read_to_string(path) else {
+        let Ok(data) = folder.read(path) else {
+            complete.store(false, std::sync::atomic::Ordering::Relaxed);
             continue;
         };
-        let Ok(event) = serde_json::from_str::<Value>(&data) else {
+        let Ok(event) = serde_json::from_slice::<Value>(&data) else {
             continue;
         };
         if let Some(ts) = event.get("timestamp").and_then(Value::as_str) {
@@ -407,8 +536,8 @@ fn session_overview(files: &[PathBuf]) -> (Option<String>, Option<String>, Optio
 }
 
 fn read_metadata_title(session_dir: &Path) -> Option<String> {
-    let data = fs::read_to_string(session_dir.join("metadata.json")).ok()?;
-    let meta: Value = serde_json::from_str(&data).ok()?;
+    let data = read_history_bytes(&session_dir.join("metadata.json")).ok()?;
+    let meta: Value = serde_json::from_slice(&data).ok()?;
     meta.get("title")
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -506,9 +635,155 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn transcript_preserves_numeric_order_and_fallback_ids_across_bad_events() {
+        let home = crate::test_utils::SandboxHome::new();
+        let events = home.path().join(".openhands/sessions/s1/events");
+        fs::create_dir_all(&events).unwrap();
+        let damaged = [4, 64, 192];
+        for i in (0..259).rev() {
+            let mut event = user_event();
+            event.as_object_mut().unwrap().remove("id");
+            event["args"]["content"] = json!(format!("line {i}"));
+            let data = if damaged.contains(&i) {
+                "{".to_string()
+            } else {
+                event.to_string()
+            };
+            fs::write(events.join(format!("{i}.json")), data).unwrap();
+        }
+        let msgs = load_messages("openhands://s1").unwrap();
+        assert_eq!(msgs.len(), 256);
+        let intact = (0..259).filter(|i| !damaged.contains(i));
+        for (msg, i) in msgs.iter().zip(intact) {
+            assert_eq!(msg.uuid, format!("s1-{i}"));
+            assert_eq!(
+                msg.content.as_ref().unwrap()[0]["text"],
+                format!("line {i}")
+            );
+        }
+    }
+
+    #[test]
+    fn an_event_removed_after_enumeration_does_not_cache_a_partial_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("1.json");
+        fs::write(&first, user_event().to_string()).unwrap();
+        fs::write(dir.path().join("2.json"), assistant_event().to_string()).unwrap();
+        let files = event_files(dir.path());
+        fs::remove_file(first).unwrap();
+        let (rows, complete) = read_events(
+            "openhands://s1",
+            dir.path(),
+            files.par_iter().map(|p| (p.as_path(), None)),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].uuid, "s1-7");
+        assert!(!complete);
+    }
+
+    #[test]
+    fn overview_keeps_file_order_and_rechecks_old_events() {
+        let events = tempfile::tempdir().unwrap();
+        for id in 0..259 {
+            let mut record = if id == 65 {
+                toolcall_event()
+            } else {
+                user_event()
+            };
+            record["timestamp"] = json!(id.to_string());
+            record["args"]["content"] = json!(format!("message {id}"));
+            fs::write(events.path().join(format!("{id}.json")), record.to_string()).unwrap();
+        }
+        let files = event_files(events.path());
+        let overview = || listed_overview(events.path(), &files);
+        assert_eq!(
+            overview(),
+            (
+                Some("message 0".into()),
+                Some("0".into()),
+                Some("258".into()),
+                true
+            )
+        );
+        assert_eq!(overview().0.as_deref(), Some("message 0"));
+        fs::write(&files[0], "invalid").unwrap();
+        fs::write(&files[65], "invalid").unwrap();
+        assert_eq!(
+            overview(),
+            (
+                Some("message 1".into()),
+                Some("1".into()),
+                Some("258".into()),
+                false
+            )
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn old_event_edits_and_new_event_files_invalidate_the_window() {
+        let home = crate::test_utils::SandboxHome::new();
+        let events = home.path().join(".openhands/sessions/s1/events");
+        fs::create_dir_all(&events).unwrap();
+        let first = events.join("1.json");
+        fs::write(&first, user_event().to_string()).unwrap();
+        let load = || {
+            crate::commands::multi_provider::window::messages("openhands", "openhands://s1", 0)
+                .unwrap()
+                .messages
+        };
+        let a = load();
+        assert!(std::sync::Arc::ptr_eq(&a, &load()));
+        fs::write(&first, assistant_event().to_string()).unwrap();
+        assert_eq!(load()[0].uuid, "s1-7");
+        fs::write(events.join("9.json"), user_event().to_string()).unwrap();
+        assert_eq!(load().len(), 2);
+        fs::remove_file(&first).unwrap();
+        assert_eq!(load()[0].uuid, "s1-1");
+    }
+
+    #[test]
     fn events_dir_rejects_traversal() {
         assert!(events_dir_for("../../etc").is_err());
         assert!(events_dir_for("a/b").is_err());
         assert!(events_dir_for("").is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn filtering_over_many_event_files_does_not_spend_the_limit_on_excluded_rows() {
+        let home = crate::test_utils::SandboxHome::new();
+        let events = home.path().join(".openhands/sessions/s1/events");
+        fs::create_dir_all(&events).unwrap();
+        for i in 0..270 {
+            let mut event = user_event();
+            event["id"] = json!(i);
+            fs::write(events.join(format!("{i}.json")), event.to_string()).unwrap();
+        }
+        let mut answer = assistant_event();
+        answer["args"]["content"] = json!("run ls");
+        answer["id"] = json!(270);
+        fs::write(events.join("270.json"), answer.to_string()).unwrap();
+        let filters = json!({"sessionIds":["s1"],"messageType":"assistant"});
+        let hits = search_with_filters("run ls", 1, &SearchFilters::parse(&filters));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].uuid, "s1-270");
+        assert_eq!(search("run ls", 1).unwrap()[0].uuid, "s1-0");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn search_hits_carry_scanned_project_path() {
+        let home = crate::test_utils::SandboxHome::new();
+        let events = home.path().join(".openhands/sessions/s1/events");
+        fs::create_dir_all(&events).unwrap();
+        fs::write(events.join("1.json"), user_event().to_string()).unwrap();
+
+        let projects = scan_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        let hits = search("run ls", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].project_path.as_ref(), Some(&projects[0].path));
     }
 }

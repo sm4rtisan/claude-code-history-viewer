@@ -242,6 +242,18 @@ describe("provider pricing boundaries", () => {
         { providerId: "kilo" },
       ),
     ).toBeNull();
+    // Hermes Agent bills through OpenRouter, Nous Portal, subscriptions and
+    // other routes; only the cost it records itself is authoritative.
+    expect(
+      calculateModelPrice(
+        "anthropic/claude-sonnet-4.6",
+        oneMillionTokens,
+        oneMillionTokens,
+        0,
+        0,
+        { providerId: "hermes" },
+      ),
+    ).toBeNull();
   });
 
   it("applies GPT-5.6 and GPT-5.4 long-context pricing", () => {
@@ -268,6 +280,7 @@ describe("provider pricing boundaries", () => {
   });
 
   it("selects Gemini's long-context tier only above its threshold", () => {
+    // gemini-2.5-pro's own rates, as they applied through 2026-11-30.
     expect(
       calculateModelPrice(
         "gemini-2.5-pro",
@@ -275,7 +288,7 @@ describe("provider pricing boundaries", () => {
         oneMillionTokens,
         0,
         oneMillionTokens,
-        { contextTokens: 200_000 },
+        { contextTokens: 200_000, ratesUntil: "2026-11-30" },
       ),
     ).toBeCloseTo(11.375);
     expect(
@@ -285,9 +298,22 @@ describe("provider pricing boundaries", () => {
         oneMillionTokens,
         0,
         oneMillionTokens,
-        { contextTokens: 200_001 },
+        { contextTokens: 200_001, ratesUntil: "2026-11-30" },
       ),
     ).toBeCloseTo(17.75);
+    // From 2026-12-01 requests bill at gemini-3.8-flash's rates: no long tier.
+    for (const contextTokens of [200_000, 200_001]) {
+      expect(
+        calculateModelPrice(
+          "gemini-2.5-pro",
+          oneMillionTokens,
+          oneMillionTokens,
+          0,
+          oneMillionTokens,
+          { contextTokens },
+        ),
+      ).toBeCloseTo(9.15);
+    }
   });
 
   it("prices Gemini 3.1 Pro Preview, including custom tools and long context", () => {
@@ -360,24 +386,22 @@ describe("provider pricing boundaries", () => {
   });
 
   it("prices the current Gemini 3.6 and 3.7 Flash generations", () => {
-    expect(
-      calculateModelPrice(
-        "gemini-3.7-flash",
-        oneMillionTokens,
-        oneMillionTokens,
-        0,
-        oneMillionTokens,
-      ),
-    ).toBeCloseTo(4.575);
-    expect(
-      calculateModelPrice(
-        "gemini-3.6-flash-preview",
-        oneMillionTokens,
-        oneMillionTokens,
-        0,
-        oneMillionTokens,
-      ),
-    ).toBeCloseTo(4.575);
+    for (const model of ["gemini-3.7-flash", "gemini-3.6-flash-preview"]) {
+      // The promotional rates through 2026-12-31, then the doubled rates.
+      expect(
+        calculateModelPrice(
+          model,
+          oneMillionTokens,
+          oneMillionTokens,
+          0,
+          oneMillionTokens,
+          { ratesUntil: "2026-12-31" },
+        ),
+      ).toBeCloseTo(4.575);
+      expect(
+        calculateModelPrice(model, oneMillionTokens, oneMillionTokens, 0, oneMillionTokens),
+      ).toBeCloseTo(9.15);
+    }
   });
 
   it("does not apply text pricing to modality-specific models", () => {

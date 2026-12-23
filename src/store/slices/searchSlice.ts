@@ -7,13 +7,24 @@
 import { api } from "@/services/api";
 import { toast } from "sonner";
 import type { ClaudeMessage, SearchFilters } from "../../types";
-import { AppErrorType } from "../../types";
+import i18n from "../../i18n";
+import { errorDetail } from "@/utils/errorDetail";
 import type { StateCreator } from "zustand";
-import { searchMessagesAsync, buildSearchIndex, isSearchIndexReady, linearSearchMessages } from "../../utils/searchIndex";
+import { hasUnloadedMessages } from "@/utils/pagination";
+import { hiddenBranchUuids } from "@/utils/conversationBranches";
+import {
+  groupedMatches,
+  occurrenceAt,
+  occurrenceCount,
+  retainedOccurrenceIndex,
+  type SessionSearchHit,
+} from "@/utils/sessionMatches";
+import { ownPlace, ownWork } from "@/navigation/ownership";
+import { searchLoadedMessages } from "../../utils/searchIndex";
+import { MESSAGE_PAGE_SIZE } from "./messageSlice";
 import {
   type SearchState,
   type SearchFilterType,
-  type SearchMatch,
   type FullAppStore,
   createEmptySearchState,
 } from "./types";
@@ -37,7 +48,7 @@ export interface SearchSliceActions {
   searchMessages: (query: string, filters?: SearchFilters) => Promise<void>;
   setSearchFilters: (filters: SearchFilters) => void;
   // Session search
-  setSessionSearchQuery: (query: string) => Promise<void> | void;
+  setSessionSearchQuery: FullAppStore["setSessionSearchQuery"];
   setSearchFilterType: (filterType: SearchFilterType) => void;
   goToNextMatch: () => void;
   goToPrevMatch: () => void;
@@ -81,6 +92,8 @@ export const createSearchSlice: StateCreator<
   // is async - earlier async result can otherwise land on top of a later
   // sync result).
   let sessionSearchRequestId = 0;
+  let globalSearchRequestId = 0;
+  let pendingFind: { path: string; response: Promise<SessionSearchHit[]> } | null = null;
 
   return {
   ...initialSearchState,
@@ -97,12 +110,21 @@ export const createSearchSlice: StateCreator<
     const nativeClaudePath = claudePath || undefined;
     const wslProviders = wslEnabled ? getWslSearchableProviderIds(activeProviders) : undefined;
 
+    // Not scoped to a project: the latest call owns the results - a clear
+    // included, so a search still pending when the query is cleared lands
+    // nothing. Its failure is feedback, raised only while no navigation has
+    // begun since.
+    const requestId = ++globalSearchRequestId;
+
     if (!query.trim() || (!claudePath && !hasAlternativeSource)) {
       set({ searchResults: [], searchQuery: "" });
       return;
     }
 
     set({ searchQuery: query });
+    const owner = ownWork(get, {
+      isLatest: () => requestId === globalSearchRequestId,
+    });
     try {
       const results = (hasNonClaudeProviders || hasCustomPaths || wslEnabled)
         ? await api<ClaudeMessage[]>("search_all_providers", {
@@ -120,10 +142,12 @@ export const createSearchSlice: StateCreator<
             query,
             filters,
           });
-      set({ searchResults: results });
+      if (owner.ownsData()) set({ searchResults: results });
     } catch (error) {
       console.error("Failed to search messages:", error);
-      get().setError({ type: AppErrorType.UNKNOWN, message: String(error) });
+      if (!owner.ownsFeedback()) return;
+      // A search that failed says so; the app and its tabs stay.
+      toast.error(i18n.t("error.searchFailed", { detail: errorDetail(error) }));
     }
   },
 
@@ -132,11 +156,15 @@ export const createSearchSlice: StateCreator<
   },
 
   // Session search (KakaoTalk-style navigation)
-  setSessionSearchQuery: async (query: string) => {
+  setSessionSearchQuery: async (query, source) => {
     const requestId = ++sessionSearchRequestId;
     const { sessionSearch } = get();
     const { filterType } = sessionSearch;
-    const sessionPath = get().selectedSession?.file_path;
+    const { selectedSession, activeDocumentId, excludeSidechain, showSystemMessages } = get();
+    const sessionPath = selectedSession?.file_path;
+    const provider = selectedSession?.provider ?? "claude";
+    // Its toast is feedback: also gone once the user has navigated.
+    const ownsPlace = ownPlace(get);
 
     // Empty query clears search results
     if (!query.trim()) {
@@ -146,14 +174,32 @@ export const createSearchSlice: StateCreator<
       return;
     }
 
-    // Set searching state
-    set((state) => ({
-      sessionSearch: {
-        ...state.sessionSearch,
-        query,
-        isSearching: true,
-      },
-    }));
+    // A pending user search still owns navigation if a newer page lands
+    // first. A completed one needs fresh counts and highlights only.
+    const passive = source === "watcher" && !sessionSearch.isSearching;
+    if (!passive) {
+      set({ sessionSearch: { ...sessionSearch, query, isSearching: true } });
+    }
+
+    const publish = (hits: SessionSearchHit[], messages?: ClaudeMessage[]) => {
+      const matches = groupedMatches(hits);
+      const current = get().sessionSearch;
+      const active = passive ? occurrenceAt(current.matches, current.currentMatchIndex) : undefined;
+      set({
+        sessionSearch: {
+          query,
+          matches,
+          currentMatchIndex: retainedOccurrenceIndex(matches, active),
+          // A navigation command may have arrived during the scan.
+          preserveScroll: passive && current === sessionSearch,
+          isSearching: false,
+          filterType,
+          results: messages
+            ? matches.map((m) => messages[m.messageIndex]).filter((m): m is ClaudeMessage => !!m)
+            : [],
+        },
+      });
+    };
 
     // Helper: predicate "this request is still the latest one AND the user
     // is still on the session it was issued for". Re-checked after EVERY
@@ -162,73 +208,57 @@ export const createSearchSlice: StateCreator<
     // error) from landing on the new session's state.
     const isStillLatest = () =>
       requestId === sessionSearchRequestId &&
-      get().selectedSession?.file_path === sessionPath;
+      get().selectedSession?.file_path === sessionPath &&
+      (get().selectedSession?.provider ?? "claude") === provider &&
+      get().activeDocumentId === activeDocumentId &&
+      get().excludeSidechain === excludeSidechain &&
+      get().showSystemMessages === showSystemMessages &&
+      get().sessionSearch.query === query &&
+      get().sessionSearch.filterType === filterType;
 
     try {
-      // Search over the COMPLETE session, not just the loaded window —
-      // matches in unloaded older pages must be findable. The fetch is
-      // cached per session in the message slice.
-      const searchableMessages = await get().fetchFullSessionMessages();
-
-      // Session-switch guard: the full fetch resolved for a session the
-      // user has already left.
-      if (!isStillLatest()) {
+      // A partial window needs the whole conversation's search positions.
+      // Keep the paged messages intact, even after jumping to the oldest hit.
+      const state = get();
+      if (sessionPath && hasUnloadedMessages(state.pagination)) {
+        // While a large file is being scanned, only send the newest edit
+        // once it finishes. A different session is free to start immediately.
+        if (pendingFind?.path === sessionPath) {
+          await pendingFind.response.catch(() => undefined);
+          if (!isStillLatest()) return;
+        }
+        const response = api<SessionSearchHit[]>("search_session_messages", {
+          provider,
+          sessionPath,
+          query,
+          filterType,
+          excludeSidechain: excludeSidechain && state.parentSessionStack.length === 0,
+          showSystemMessages,
+          hiddenUuids: hiddenBranchUuids(state.conversationBranches, state.branchSelections),
+        });
+        pendingFind = { path: sessionPath, response };
+        const hits = await response.finally(() => {
+          if (pendingFind?.response === response) pendingFind = null;
+        });
+        if (!isStillLatest()) return;
+        publish(hits);
         return;
       }
 
-      // Search strategy: Worker (async) > linear fallback (sync)
-      let searchResults: Array<{ messageUuid: string; messageIndex: number; matchIndex: number; matchCount: number }>;
-
-      if (isSearchIndexReady()) {
-        // Worker index is ready — use fast async search
-        searchResults = await searchMessagesAsync(query, filterType);
-      } else {
-        // Index not ready — use linear search (instant, ~100-200ms for 50k messages)
-        searchResults = linearSearchMessages(searchableMessages, query, filterType);
-        // Trigger background Worker index build for future searches
-        buildSearchIndex(searchableMessages);
-      }
-
-      // Drop stale results: a newer search has been started while this one
-      // was awaiting. The newer search owns `isSearching` and will clear it
-      // on its own success / failure path, so we intentionally do not touch
-      // it here.
+      // A complete session needs no more I/O. Keep the same grouping and
+      // occurrence order when scrolling has just loaded its last page.
+      const messages = await state.fetchFullSessionMessages();
       if (!isStillLatest()) return;
-
-      // Convert to SearchMatch format (filter valid indices)
-      const matches: SearchMatch[] = searchResults
-        .filter(
-          (result) =>
-            result.messageIndex >= 0 &&
-            result.messageIndex < searchableMessages.length
-        )
-        .map((result) => ({
-          messageUuid: result.messageUuid,
-          messageIndex: result.messageIndex,
-          matchIndex: result.matchIndex,
-          matchCount: result.matchCount,
-        }));
-
-      // Save match results (auto-navigate to first match)
-      set((state) => ({
-        sessionSearch: {
-          query,
-          matches,
-          currentMatchIndex: matches.length > 0 ? 0 : -1,
-          isSearching: false,
-          filterType: state.sessionSearch.filterType,
-          results: matches
-            .map((m) => searchableMessages[m.messageIndex])
-            .filter((m): m is ClaudeMessage => m !== undefined),
-        },
-      }));
+      const hits = await searchLoadedMessages(messages, query, filterType, MESSAGE_PAGE_SIZE);
+      if (!isStillLatest() || get().messages !== state.messages) return;
+      publish(hits, messages);
     } catch (error) {
       console.error("[Search] Failed to search messages:", error);
       // Drop stale error: a newer search has already started and owns
       // the `isSearching` state.
       if (!isStillLatest()) return;
       const message = error instanceof Error ? error.message : String(error);
-      toast.error(`Failed to search messages: ${message}`);
+      if (ownsPlace()) toast.error(`Failed to search messages: ${message}`);
       set((state) => ({
         sessionSearch: {
           query,
@@ -239,18 +269,30 @@ export const createSearchSlice: StateCreator<
           results: [],
         },
       }));
+    } finally {
+      // The spinner is this search's to stop, also when the session changed
+      // under it (nothing else would) - unless a newer search took it over.
+      if (
+        requestId === sessionSearchRequestId &&
+        get().sessionSearch.isSearching
+      ) {
+        set((state) => ({
+          sessionSearch: { ...state.sessionSearch, isSearching: false },
+        }));
+      }
     }
   },
 
   goToNextMatch: () => {
     const { sessionSearch } = get();
-    if (sessionSearch.matches.length === 0) return;
+    const totalMatches = occurrenceCount(sessionSearch.matches);
+    if (totalMatches === 0) return;
 
-    const nextIndex =
-      (sessionSearch.currentMatchIndex + 1) % sessionSearch.matches.length;
+    const nextIndex = (sessionSearch.currentMatchIndex + 1) % totalMatches;
     set({
       sessionSearch: {
         ...sessionSearch,
+        preserveScroll: false,
         currentMatchIndex: nextIndex,
       },
     });
@@ -260,7 +302,7 @@ export const createSearchSlice: StateCreator<
     const { sessionSearch } = get();
     if (sessionSearch.matches.length === 0) return;
 
-    const totalMatches = sessionSearch.matches.length;
+    const totalMatches = occurrenceCount(sessionSearch.matches);
     const prevIndex =
       sessionSearch.currentMatchIndex <= 0
         ? totalMatches - 1
@@ -269,6 +311,7 @@ export const createSearchSlice: StateCreator<
     set({
       sessionSearch: {
         ...sessionSearch,
+        preserveScroll: false,
         currentMatchIndex: prevIndex,
       },
     });
@@ -276,11 +319,11 @@ export const createSearchSlice: StateCreator<
 
   goToMatchIndex: (index: number) => {
     const { sessionSearch } = get();
-    const { matches } = sessionSearch;
+    const total = occurrenceCount(sessionSearch.matches);
 
-    if (index < 0 || index >= matches.length) {
+    if (!Number.isInteger(index) || index < 0 || index >= total) {
       console.warn(
-        `[Search] Invalid match index: ${index} (total: ${matches.length})`
+        `[Search] Invalid match index: ${index} (total: ${total})`
       );
       return;
     }
@@ -288,18 +331,22 @@ export const createSearchSlice: StateCreator<
     set({
       sessionSearch: {
         ...sessionSearch,
+        preserveScroll: false,
         currentMatchIndex: index,
       },
     });
   },
 
+  // A clear is the latest request too: a search still running lands nothing.
   clearSessionSearch: () => {
+    sessionSearchRequestId += 1;
     set((state) => ({
       sessionSearch: createEmptySearchState(state.sessionSearch.filterType),
     }));
   },
 
   setSearchFilterType: (filterType: SearchFilterType) => {
+    sessionSearchRequestId += 1;
     set(() => ({
       sessionSearch: createEmptySearchState(filterType),
     }));

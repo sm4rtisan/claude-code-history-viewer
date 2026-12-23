@@ -2,6 +2,23 @@
 
 **Verified on:** 2026-09-02
 
+## 2026-11-30: dated rate periods
+
+Checked on 2026-11-30 against https://ai.google.dev/gemini-api/docs/pricing (read as markdown). Every number below matched the table; none differed. `verifiedAt` and `auditedAt` are unchanged because this was a check of the scheduled changes only, not a full audit.
+
+Google changes these rates on fixed dates, so the table keeps the old rates as `earlierRates` (see [README.md](README.md#dated-rates-earlierrates)) and a request is priced at the rate in effect on its UTC day:
+
+| Model ID | Through (inclusive, UTC) | Input / output / cache read (USD/1M) | From the next day |
+|---|---|---|---|
+| gemini-4-carbon, gemini-4-argon | 2026-11-30 | 2.00 / 10.00 / 0.10 | 4.00 / 20.00 / 0.20 |
+| gemini-3.8-flash, gemini-3.7-flash, gemini-3.6-flash | 2026-12-31 | 0.75 / 3.75 / 0.075 | 1.50 / 7.50 / 0.15 |
+| gemini-2.5-pro | 2026-11-30 | 1.25 / 10.00 / 0.125 (above 200k: 2.50 / 15.00 / 0.25) | gemini-3.8-flash's rates: 0.75 / 3.75 / 0.075 through 2026-12-31, then 1.50 / 7.50 / 0.15 |
+| gemini-2.5-flash | 2026-11-30 | 0.30 / 2.50 / 0.03 | gemini-3.5-flash-lite's rates: 0.30 / 2.50 / 0.03 (no change today; the period keeps the own rates apart so a later change to gemini-3.5-flash-lite does not reprice older requests) |
+
+- The pricing page says that from 2026-12-01 requests to `gemini-2.5-pro` and `gemini-2.5-flash` are routed to `gemini-3.8-flash` and `gemini-3.5-flash-lite` and billed at their rates. The table prices the routed requests under the model id that was requested, so the history of `gemini-2.5-pro` keeps its old 200k long-context tier up to 2026-11-30 and has none after it (`gemini-3.8-flash` has no long-context tier).
+- Only the Standard rate is tabulated; the page's Batch, Flex and Priority rows move on the same dates (for example Priority $3.60 → $7.20 input for the Gemini 4 models) and are not priced by the table.
+- `gemini-3.7-flash` is not on the pricing page any more (the page lists 3.8 and 3.6 Flash); its row follows the schedule recorded on 2026-09-02 until the page says otherwise.
+
 ## Sources
 
 - https://ai.google.dev/gemini-api/docs/pricing (accessed 2026-09-02)
@@ -125,3 +142,22 @@
 ## 2026-10-10 update (pricing watch)
 
 - **`gemini-nano-banana-2.1` excluded, not priced.** https://ai.google.dev/gemini-api/docs/pricing: "An update to Nano Banana 2 (Gemini 3.1 Flash Image), built for high-efficiency image generation…"; input "$1.50 (text/image/video)", output "$7.50 (text and thinking)" / "$30.00 (images)". Image output tokens can't be told apart from text output in token-only usage, so the id is added to `TOKEN_UNSUPPORTED_MODEL_PATTERNS` (`/^gemini-nano-banana(?:-|$)/`); the existing `-image` pattern did not catch it. OpenRouter's $1.5/$7.5 is the text rate only. The watch keeps listing it under new models until its 45-day window closes (~2026-11-20).
+
+## 2026-11-18 update (pricing watch #647)
+
+- **`gemini-3.8-flash`: unchanged.** https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash, Standard, paid tier: input "$0.75 through December 31, 2026. $1.50 starting January 1, 2027."; output "$3.75 through December 31, 2026. $7.50 starting January 1, 2027."; context caching "$0.075 through December 31, 2026. $0.15 starting January 1, 2027.". OpenRouter's $0.825 / $4.125 / $0.0825 is a flat 10% above the official rate; recorded as known feed differences.
+
+## 2026-11-22 full audit (pricing watch #647)
+
+Every Gemini entry re-checked against https://ai.google.dev/gemini-api/docs/pricing (Standard, paid tier), https://ai.google.dev/gemini-api/docs/models and https://ai.google.dev/gemini-api/docs/deprecations.
+
+- **Rates unchanged**: 3.8 Flash and 3.6 Flash (0.75 / 3.75 / 0.075 through 2026-12-31), 3.5 Flash-Lite (0.30 / 2.50 / 0.03), 3.1 Flash-Lite (0.25 / 1.50 / 0.025), 3.1 Pro Preview (2 / 12 / 0.20; >200k 4 / 18 / 0.40), 3 Flash Preview (0.50 / 3 / 0.05), 2.5 Pro (1.25 / 10 / 0.125; >200k 2.50 / 15 / 0.25), 2.5 Flash (0.30 / 2.50 / 0.03), 2.5 Flash-Lite (0.10 / 0.40 / 0.01).
+- **`gemini-2.5-pro` / `gemini-2.5-flash` retire 2026-12-01**: "Effective December 1, 2026, all API requests to `gemini-2.5-pro` will automatically route to `gemini-3.8-flash` and be billed at Gemini 3.8 Flash rates" (2.5 Flash → `gemini-3.5-flash-lite`). Recorded `deprecatedAt: 2026-12-01` with those `replacedBy`. `gemini-2.5-flash-lite` "is not deprecated".
+- **`gemini-3.7-flash` / `gemini-3.5-flash`**: not on the pricing page; the deprecations page says their endpoints "automatically route API requests to `gemini-3.8-flash`" / "`gemini-3.6-flash`". Kept at their recorded rates and dates.
+- **Added Gemini 4** (not on the Free tier; implicit caching only): `gemini-4-carbon` and `gemini-4-argon` "$2.00 through November 30, 2026. $4.00 starting December 1, 2026." input, $10 → $20 output, $0.10 → $0.20 caching — recorded at the current rate with the December rate in `note`, as for 3.8 Flash; `gemini-4-neon` 3 / 15 / 0.15; `gemini-4-hydrogen` 1.50 / 7.50 / 0.075. No long-context tier is published.
+- **Not added**: Gemini Omni Flash (`gemini-omni-1.1/1.2-flash`, video generation), Nano Banana 2.1 (image), TTS and Live models — not coding-assistant chat models.
+
+## 2026-12-08 update (pricing watch #647)
+
+- **`gemini-4-argon` retires 2026-12-15.** https://ai.google.dev/gemini-api/docs/deprecations (now served from aistudio.google.com/docs/deprecations), "Gemini 4 models": `gemini-4-argon`, released October 13, 2026, shutdown December 15, 2026, replacement `gemini-4-carbon`; "API requests to gemini-4-argon will automatically route to gemini-4-carbon" at Gemini 4 Carbon rates. Recorded `deprecatedAt: 2026-12-15`, `replacedBy: gemini-4-carbon`. The pricing page lists both at $4.00 / $20.00 / $0.20 (Standard, paid tier), so the routed period needs no new `earlierRates` item. LiteLLM reported the date first.
+- **`gemini-omni-1.1-flash` / `gemini-omni-1.2-flash`** are still listed by the watch as new models; they stay excluded (video generation, see the 2026-11-22 audit) and drop out of the 45-day window in December.

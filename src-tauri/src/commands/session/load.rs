@@ -1,28 +1,27 @@
 //! Session loading functions
 
-use crate::commands::stats::session_files;
+use super::timestamp_fill::fill_missing_timestamps;
+use crate::commands::stats::session_files::{self, FileVersion};
 use crate::models::{ClaudeMessage, ClaudeSession, MessagePage, RawLogEntry};
-use crate::utils::{extract_project_name, find_line_ranges, find_line_starts};
+use crate::utils::{extract_project_name, find_line_starts};
 use chrono::{DateTime, Utc};
 use memmap2::Mmap;
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
-use uuid::Uuid;
 
 /// Cache entry for a single session file (supports incremental parsing)
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 struct CachedSessionMetadata {
-    /// File modification time (as Unix timestamp)
-    modified_time: u64,
-    /// File size in bytes (for detecting append-only changes)
-    file_size: u64,
-    /// Last byte offset processed (for incremental parsing)
-    last_byte_offset: u64,
+    version: FileVersion,
+    /// The key used to select this candidate, retained when a page warms the
+    /// cache so a numeric offset cannot skip another file on the next page.
+    page_sort_key: i64,
+    record_guard: Option<String>,
     /// Cached session data (None if file had no valid messages)
     session: Option<ClaudeSession>,
     /// Number of sidechain messages (for filtering adjustment)
@@ -64,15 +63,20 @@ struct SessionMetadataCache {
 // stale caches must be invalidated to recompute project_name.
 // Bumped 11 -> 12: Claude Code `ai-title` records now set the session title
 // (and are no longer counted as messages); stale caches must be invalidated.
-const CACHE_VERSION: u32 = 12;
+// Bumped 12 -> 13: Claude Code `api-request*` records are no longer counted as
+// messages, so a cached count could keep a subagent transcript listed (#735).
+// Bumped 13 -> 14: full file versions and stable page membership.
+const CACHE_VERSION: u32 = 14;
 const DEFAULT_SESSION_PAGE_LIMIT: usize = 250;
 const MAX_SESSION_PAGE_LIMIT: usize = 500;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionPage {
-    pub sessions: Vec<ClaudeSession>,
+pub struct SessionPage<T = ClaudeSession> {
+    pub sessions: Vec<T>,
     pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_count: Option<usize>,
     pub offset: usize,
     pub limit: usize,
     pub next_offset: usize,
@@ -84,10 +88,15 @@ fn get_cache_path(project_path: &str) -> PathBuf {
     PathBuf::from(project_path).join(".session_cache.json")
 }
 
-/// Load cache from disk
+/// Load cache from disk. The cache file lies in the project's history
+/// folder, so it is opened as a history file is: a symlink or a FIFO named
+/// like it is no cache (`session_files::open_history_file`).
 fn load_cache(project_path: &str) -> SessionMetadataCache {
     let cache_path = get_cache_path(project_path);
-    if let Ok(content) = fs::read_to_string(&cache_path) {
+    let mut content = String::new();
+    let read = session_files::open_history_file(&cache_path)
+        .and_then(|mut file| std::io::Read::read_to_string(&mut file, &mut content));
+    if read.is_ok() {
         if let Ok(cache) = serde_json::from_str::<SessionMetadataCache>(&content) {
             if cache.version == CACHE_VERSION {
                 return cache;
@@ -100,44 +109,74 @@ fn load_cache(project_path: &str) -> SessionMetadataCache {
 /// Save cache to disk atomically (best effort, errors are ignored)
 fn save_cache(project_path: &str, cache: &SessionMetadataCache) {
     let cache_path = get_cache_path(project_path);
-    if let Ok(content) = serde_json::to_string(cache) {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_path = cache_path.with_extension(format!("json.{nonce}.tmp"));
-        if fs::write(&tmp_path, content.as_bytes()).is_ok() {
-            // On Windows, fs::rename fails if the destination already exists
-            #[cfg(target_os = "windows")]
-            {
-                if cache_path.exists() {
-                    let _ = fs::remove_file(&cache_path);
-                }
-            }
-            let _ = fs::rename(&tmp_path, &cache_path);
+    // An exclusive temporary file avoids collisions between simultaneous
+    // scans. Persist replaces the destination atomically, including Windows.
+    let Ok(mut temp) = tempfile::NamedTempFile::new_in(project_path) else {
+        return;
+    };
+    {
+        use std::io::Write;
+        let mut writer = std::io::BufWriter::new(temp.as_file_mut());
+        if serde_json::to_writer(&mut writer, cache).is_err() || writer.flush().is_err() {
+            return;
         }
     }
+    let _ = temp.persist(cache_path);
 }
 
-/// Get file modification time as Unix timestamp
-fn get_modified_time(path: &PathBuf) -> Option<u64> {
-    path.metadata()
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-}
+impl CachedSessionMetadata {
+    fn from_result(
+        version: FileVersion,
+        page_sort_key: i64,
+        result: Option<&SessionExtractionResult>,
+    ) -> Self {
+        Self {
+            version,
+            page_sort_key,
+            record_guard: result.and_then(|r| r.record_guard.clone()),
+            session: result.map(|r| r.session.clone()),
+            sidechain_count: result.map_or(0, |r| r.sidechain_count),
+            has_tool_use: result.is_some_and(|r| r.has_tool_use),
+            has_errors: result.is_some_and(|r| r.has_errors),
+            first_user_content: result.and_then(|r| r.first_user_content.clone()),
+            last_user_content: result.and_then(|r| r.last_user_content.clone()),
+            first_assistant_text: result.and_then(|r| r.first_assistant_text.clone()),
+            rename_name: result.and_then(|r| r.rename_name.clone()),
+        }
+    }
 
-/// Get file size in bytes
-fn get_file_size(path: &PathBuf) -> Option<u64> {
-    path.metadata().ok().map(|m| m.len())
+    fn resume(&self, current: FileVersion) -> Option<IncrementalParseState> {
+        let session = self.session.as_ref()?;
+        if self.version.id != current.id || self.version.len >= current.len || self.version.len == 0
+        {
+            return None;
+        }
+        Some(IncrementalParseState {
+            previous: self.version,
+            record_guard: self.record_guard.clone()?,
+            message_count: session.message_count,
+            sidechain_count: self.sidechain_count,
+            last_timestamp: Some(session.last_message_time.clone()),
+            has_tool_use: self.has_tool_use,
+            has_errors: self.has_errors,
+            session_id: Some(session.actual_session_id.clone()),
+            first_timestamp: Some(session.first_message_time.clone()),
+            summary: session.summary.clone(),
+            first_user_content: self.first_user_content.clone(),
+            last_user_content: self.last_user_content.clone(),
+            first_assistant_text: self.first_assistant_text.clone(),
+            rename_name: self.rename_name.clone(),
+            entrypoint: session.entrypoint.clone(),
+            project_name: Some(session.project_name.clone()),
+        })
+    }
 }
 
 /// Data needed for incremental parsing continuation
 #[derive(Clone)]
 struct IncrementalParseState {
-    /// Byte offset to start reading from
-    start_offset: u64,
+    previous: FileVersion,
+    record_guard: String,
     /// Previous message count
     message_count: usize,
     /// Previous sidechain count
@@ -178,6 +217,10 @@ struct LineClassifier {
     is_sidechain: Option<bool>,
     #[serde(rename = "isMeta")]
     is_meta: Option<bool>,
+    // Presence only (no allocation): the parser drops a line with neither.
+    #[serde(rename = "sessionId")]
+    session_id: Option<serde::de::IgnoredAny>,
+    timestamp: Option<serde::de::IgnoredAny>,
 }
 
 /// Minimal struct for extracting session metadata without full message parsing
@@ -236,8 +279,8 @@ struct QuickLineClassifier {
 struct SessionExtractionResult {
     session: ClaudeSession,
     sidechain_count: usize,
-    /// Final byte offset after parsing (for incremental updates)
-    final_byte_offset: u64,
+    version: Option<FileVersion>,
+    record_guard: Option<String>,
     /// Whether `tool_use` was detected
     has_tool_use: bool,
     /// Whether errors were detected
@@ -250,14 +293,6 @@ struct SessionExtractionResult {
     first_assistant_text: Option<String>,
     /// Rename name from /rename command (for caching)
     rename_name: Option<String>,
-}
-
-/// Fast session metadata extraction with two-phase parsing:
-/// Phase 1: Extract essential metadata from first ~50 lines
-/// Phase 2: Count remaining messages with minimal parsing
-/// Always extracts total count (without sidechain filtering) for caching purposes
-fn extract_session_metadata_from_file(file_path: &PathBuf) -> Option<SessionExtractionResult> {
-    extract_session_metadata_internal(file_path, None)
 }
 
 /// The lines of a session file for a metadata scan. A line that is not UTF-8
@@ -275,31 +310,54 @@ fn session_lines(reader: impl BufRead) -> impl Iterator<Item = String> {
         .flatten()
 }
 
-/// Incremental session metadata extraction - only parses new content from given offset
-fn extract_session_metadata_incremental(
-    file_path: &PathBuf,
-    state: IncrementalParseState,
-) -> Option<SessionExtractionResult> {
-    extract_session_metadata_internal(file_path, Some(state))
+/// An inexpensive guard against replacing the beginning or rewriting the
+/// final record in place before appending. This is a sample, not a digest of
+/// the entire file. Keep the metadata fast path bounded even for long logs.
+fn record_guard(file: &mut fs::File, len: u64) -> Option<String> {
+    const SAMPLE: u64 = 4096;
+    let mut hash = Sha256::new();
+    let mut buf = [0; SAMPLE as usize];
+    let mut end = 0;
+    for offset in [0, len.saturating_sub(SAMPLE).max(SAMPLE)] {
+        if offset >= len {
+            break;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let size = usize::try_from((len - offset).min(SAMPLE)).ok()?;
+        file.read_exact(&mut buf[..size]).ok()?;
+        hash.update(&buf[..size]);
+        end = buf[size - 1];
+    }
+    (end == b'\n').then(|| format!("{:x}", hash.finalize()))
 }
 
-/// Internal extraction function that supports both full and incremental parsing
-fn extract_session_metadata_internal(
-    file_path: &PathBuf,
+/// Extract all or just the newly appended records. Only a successful scan
+/// with no displayable messages is an empty session. Failed reads must be
+/// retried even if permissions change without changing the file version.
+fn extract_session_metadata(
+    file_path: &Path,
+    root: &Path,
     incremental_state: Option<IncrementalParseState>,
-) -> Option<SessionExtractionResult> {
-    let metadata = file_path.metadata().ok();
-    let file_size = metadata.as_ref().map_or(0, std::fs::Metadata::len);
+) -> Result<Option<SessionExtractionResult>, String> {
+    let (mut file, metadata) = session_files::open_session_file(file_path, root)?;
+    let version = FileVersion::opened(&file, &metadata);
+    // Only resume after a complete record. An unfinished JSON line may have
+    // been skipped, while a valid final line without LF was already counted.
+    // Reparse either case in full when more bytes arrive.
+    let incremental_state = incremental_state.filter(|state| {
+        version.is_some_and(|v| v.id == state.previous.id && v.len > state.previous.len)
+            && record_guard(&mut file, state.previous.len).as_ref() == Some(&state.record_guard)
+    });
+    let record_guard = record_guard(&mut file, metadata.len());
     let last_modified = metadata
-        .as_ref()
-        .and_then(|m| m.modified().ok())
+        .modified()
+        .ok()
         .map(|t| {
             let dt: DateTime<Utc> = t.into();
             dt.to_rfc3339()
         })
         .unwrap_or_else(|| Utc::now().to_rfc3339());
 
-    let mut file = session_files::open_regular_file(file_path).ok()?;
     let file_path_str = file_path.to_string_lossy().to_string();
 
     // Initialize from incremental state or start fresh
@@ -322,7 +380,7 @@ fn extract_session_metadata_internal(
         incremental_project_name,
     ) = if let Some(ref state) = incremental_state {
         (
-            state.start_offset,
+            state.previous.len,
             state.message_count,
             state.sidechain_count,
             state.first_timestamp.clone(),
@@ -351,12 +409,14 @@ fn extract_session_metadata_internal(
     let mut ai_title: Option<String> = None;
 
     // Seek to start position for incremental parsing
-    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
-        return None;
-    }
+    file.seek(SeekFrom::Start(start_offset))
+        .map_err(|error| error.to_string())?;
 
     // Use larger buffer for better I/O performance on large files
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        file.take(metadata.len().saturating_sub(start_offset)),
+    );
 
     // For incremental parsing, we skip the metadata collection phase
     // since we already have it from the previous parse
@@ -365,7 +425,7 @@ fn extract_session_metadata_internal(
     let mut lines_processed = 0usize;
     const METADATA_PHASE_LINES: usize = 100; // Full parse first N lines
 
-    for line in session_lines(reader) {
+    for line in session_lines(&mut reader) {
         if line.trim().is_empty() {
             continue;
         }
@@ -628,8 +688,11 @@ fn extract_session_metadata_internal(
         }
     }
 
+    if reader.get_ref().limit() != 0 {
+        return Err("The session changed or could not be read completely".to_string());
+    }
     if message_count == 0 {
-        return None;
+        return Ok(None);
     }
 
     let raw_project_name = file_path
@@ -666,7 +729,7 @@ fn extract_session_metadata_internal(
         .or(first_assistant_text.clone())
         .or(last_user_content.clone());
 
-    Some(SessionExtractionResult {
+    Ok(Some(SessionExtractionResult {
         session: ClaudeSession {
             session_id: file_path_str.clone(),
             actual_session_id: actual_session_id.unwrap_or_else(|| "unknown-session".to_string()),
@@ -687,18 +750,19 @@ fn extract_session_metadata_internal(
             entrypoint,
         },
         sidechain_count,
-        final_byte_offset: file_size,
+        version,
+        record_guard,
         has_tool_use,
         has_errors,
         first_user_content,
         last_user_content,
         first_assistant_text,
         rename_name,
-    })
+    }))
 }
 
 /// Message types that should always be excluded from the viewer
-const EXCLUDED_MESSAGE_TYPES: [&str; 7] = [
+const EXCLUDED_MESSAGE_TYPES: [&str; 10] = [
     "progress",
     "queue-operation",
     "file-history-snapshot",
@@ -709,6 +773,17 @@ const EXCLUDED_MESSAGE_TYPES: [&str; 7] = [
     "agent-name",
     // Claude Code's auto-generated session title; used as the session name, not a message.
     "ai-title",
+    // Claude Code's record of each API request it sent (2.1.302 and later): the
+    // request, its content-addressed message blobs, and its prompt shape. A blob's
+    // `message` repeats a conversation message, and none of these records carries
+    // `isSidechain`, so counting them listed every subagent transcript as a
+    // session of its own (#735). Real-record counts, keys only: the 60 newest
+    // local transcripts on 2026-11-07 (Claude Code 2.1.317 to 2.1.319) held
+    // 1,541 `api-request`, 1,749 `api-request-blob` and 89 `api-request-shape`
+    // records, and no record of the three types had an `isSidechain` key.
+    "api-request",
+    "api-request-blob",
+    "api-request-shape",
 ];
 
 /// System subtypes that are internal metadata (excluded from the viewer).
@@ -860,7 +935,7 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
 fn parse_timestamp_sort_key(timestamp: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(timestamp)
         .ok()
-        .map(|dt| dt.timestamp())
+        .map(|dt| dt.timestamp_millis())
 }
 
 fn session_sort_key(session: &ClaudeSession) -> i64 {
@@ -869,21 +944,8 @@ fn session_sort_key(session: &ClaudeSession) -> i64 {
         .unwrap_or(0)
 }
 
-fn metadata_sort_snapshot(path: &Path) -> (Option<u64>, u64, i64) {
-    let Ok(metadata) = path.metadata() else {
-        return (None, 0, 0);
-    };
-
-    let modified_time = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs());
-    let sort_key = modified_time
-        .and_then(|t| i64::try_from(t).ok())
-        .unwrap_or(0);
-
-    (modified_time, metadata.len(), sort_key)
+fn modified_sort_key(version: Option<FileVersion>) -> i64 {
+    version.map_or(0, |v| DateTime::<Utc>::from(v.modified).timestamp_millis())
 }
 
 fn session_with_sidechain_filter(
@@ -1024,84 +1086,27 @@ fn extract_assistant_text(content: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Categorization of how to handle a file
-enum FileParseStrategy {
-    /// Use cached data as-is (file unchanged)
-    UseCached(ClaudeSession, usize), // (session, sidechain_count)
-    /// File grew - use incremental parsing from offset
-    Incremental(PathBuf, IncrementalParseState),
-    /// Full reparse needed (new file or file shrunk/modified in place)
-    FullParse(PathBuf),
-}
-
-#[derive(Clone)]
 enum SessionPageCandidateSource {
-    Cached(Box<ClaudeSession>, usize),
-    Parse(PathBuf),
+    Cached(Box<ClaudeSession>),
+    Parse(PathBuf, Option<FileVersion>),
     KnownDropped,
 }
 
-#[derive(Clone)]
 struct SessionPageCandidate {
+    path: String,
     sort_key: i64,
     source: SessionPageCandidateSource,
 }
 
-/// In-memory record of candidate files that produced no valid session at all,
-/// keyed by project path, then file path -> (mtime, size) captured when the
-/// parse failed. `save_cache` is best-effort (a full disk or read-only project
-/// dir silently drops it), so later pages cannot rely on the on-disk cache
-/// alone to know how many candidates were already dropped by earlier pages.
-/// This registry keeps `SessionPage::total` cumulative across page calls
-/// within one app run; entries are ignored (and replaced) once the file's
-/// mtime or size changes.
-#[allow(clippy::type_complexity)]
-static PAGE_DROPPED_CANDIDATES: once_cell::sync::Lazy<
-    std::sync::Mutex<HashMap<String, HashMap<String, (u64, u64)>>>,
-> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
-
-fn is_recorded_dropped_candidate(
-    project_path: &str,
-    path_str: &str,
-    mtime: Option<u64>,
-    size: u64,
-) -> bool {
-    let registry = PAGE_DROPPED_CANDIDATES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry
-        .get(project_path)
-        .and_then(|files| files.get(path_str))
-        .is_some_and(|&(recorded_mtime, recorded_size)| {
-            Some(recorded_mtime) == mtime && recorded_size == size
-        })
-}
-
-fn record_dropped_candidate(project_path: &str, path_str: &str, mtime: Option<u64>, size: u64) {
-    let Some(mtime) = mtime else {
-        // Without a stable mtime the record could never be validated later.
-        return;
-    };
-    let mut registry = PAGE_DROPPED_CANDIDATES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry
-        .entry(project_path.to_string())
-        .or_default()
-        .insert(path_str.to_string(), (mtime, size));
-}
-
-fn clear_dropped_candidate(project_path: &str, path_str: &str) {
-    let mut registry = PAGE_DROPPED_CANDIDATES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(files) = registry.get_mut(project_path) {
-        files.remove(path_str);
-        if files.is_empty() {
-            registry.remove(project_path);
-        }
-    }
-}
+// A failed cache write must not resurrect candidates dropped on an earlier
+// page. Keep only identities of failed files, never a prompt or message.
+static PAGE_DROPPED_CANDIDATES: std::sync::LazyLock<
+    std::sync::Mutex<lru::LruCache<String, FileVersion>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(lru::LruCache::new(
+        std::num::NonZeroUsize::new(16_384).unwrap(),
+    ))
+});
 
 /// Load one page of a project's sessions.
 ///
@@ -1116,19 +1121,28 @@ pub async fn load_project_sessions_page(
     limit: Option<usize>,
 ) -> Result<SessionPage, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        load_project_sessions_page_blocking(project_path, exclude_sidechain, offset, limit)
+        load_project_sessions_blocking(
+            project_path,
+            exclude_sidechain.unwrap_or(false),
+            offset.unwrap_or(0),
+            Some(
+                limit
+                    .unwrap_or(DEFAULT_SESSION_PAGE_LIMIT)
+                    .clamp(1, MAX_SESSION_PAGE_LIMIT),
+            ),
+        )
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
-/// The load itself. Separate from the command so the body stays at one indent
-/// level and the wrapper above is the only thing that had to change.
-fn load_project_sessions_page_blocking(
+/// Use the same file validation, cache and parsing strategy for the sidebar,
+/// the session-name index and full-list clients. None requests the full list.
+fn load_project_sessions_blocking(
     project_path: String,
-    exclude_sidechain: Option<bool>,
-    offset: Option<usize>,
-    limit: Option<usize>,
+    exclude: bool,
+    offset: usize,
+    page_limit: Option<usize>,
 ) -> Result<SessionPage, String> {
     let project_path = project_path.trim().to_string();
     if project_path.is_empty() {
@@ -1140,23 +1154,27 @@ fn load_project_sessions_page_blocking(
         return Err("project_path must be an absolute path".to_string());
     }
 
+    // Prompt-history sessions (#764) are listed beside the files; a project
+    // whose folder is gone has nothing else to list.
+    let prompt_sessions = super::prompt_history::project_sessions(project_root);
+
     // The canonical root is only used to reject symlinked files that escape
     // the project directory. Cache keys and the cache file location keep the
     // caller-provided path form so they match the entries written by
     // `load_project_sessions` (canonicalizing here would orphan that cache,
     // e.g. `/var` vs `/private/var` on macOS).
-    let canonical_project_root = project_root
-        .canonicalize()
-        .map_err(|error| format!("Failed to resolve project_path: {error}"))?;
-
-    let exclude = exclude_sidechain.unwrap_or(false);
-    let offset = offset.unwrap_or(0);
-    let limit = limit
-        .unwrap_or(DEFAULT_SESSION_PAGE_LIMIT)
-        .clamp(1, MAX_SESSION_PAGE_LIMIT);
+    let canonical_project_root = match project_root.canonicalize() {
+        Ok(root) => root,
+        Err(_) if !prompt_sessions.is_empty() => project_root.to_path_buf(),
+        Err(error) => return Err(format!("Failed to resolve project_path: {error}")),
+    };
 
     let mut cache = load_cache(&project_path);
     let mut cache_updated = false;
+    // A full scan (e.g. the session-name index) can run between two pages.
+    // Only a cold full scan can assign actual timestamps to unseen files
+    // without changing the membership of an in-progress traversal.
+    let cold_full_scan = page_limit.is_none() && cache.entries.is_empty();
 
     // Hide files that are a non-leaf link in some other session's resolved
     // continuation chain (see `chain.rs`) — a Claude Code auto-continuation
@@ -1164,200 +1182,164 @@ fn load_project_sessions_page_blocking(
     // history) instead of one entry per file.
     let superseded = super::chain::superseded_chain_paths(project_root);
 
-    let mut candidates: Vec<SessionPageCandidate> = Vec::new();
+    let mut candidates: Vec<SessionPageCandidate> = prompt_sessions
+        .into_iter()
+        .map(|session| SessionPageCandidate {
+            path: session.file_path.clone(),
+            sort_key: session_sort_key(&session),
+            source: SessionPageCandidateSource::Cached(Box::new(session)),
+        })
+        .collect();
     let mut known_dropped_candidates = 0usize;
 
-    // Regular files only, no symlink below the project followed
-    // (`session_files`).
-    for path in session_files::regular_session_files(project_root) {
-        let Ok(canonical_path) = path.canonicalize() else {
-            continue;
-        };
-        if !canonical_path.starts_with(&canonical_project_root) {
+    // Remove cached prompt fragments of deleted transcripts only on a
+    // complete directory walk. Keep entries on transient enumeration errors.
+    let walk = session_files::walk_session_files(project_root);
+    if walk.errors.is_empty() && !cache.entries.is_empty() {
+        let present: std::collections::HashSet<_> =
+            walk.files.iter().map(PathBuf::as_path).collect();
+        let count = cache.entries.len();
+        cache
+            .entries
+            .retain(|path, _| present.contains(Path::new(path)));
+        cache_updated = cache.entries.len() != count;
+    }
+    for path in walk.files {
+        if !session_files::is_regular_file(&path)
+            || !path
+                .canonicalize()
+                .is_ok_and(|p| p.starts_with(&canonical_project_root))
+        {
             continue;
         }
-
-        let path_str = path.to_string_lossy().to_string();
-        let (current_mtime, current_size, modified_sort_key) = metadata_sort_snapshot(&path);
-
-        if let Some(cached) = cache.entries.get(&path_str) {
-            if Some(cached.modified_time) == current_mtime && cached.file_size == current_size {
-                let (sort_key, source) = if let Some(session) = cached.session.clone() {
-                    let sort_key = session_sort_key(&session);
-                    if session_with_sidechain_filter(
-                        session.clone(),
-                        cached.sidechain_count,
-                        exclude,
-                        &superseded,
-                    )
-                    .is_some()
-                    {
-                        (
-                            sort_key,
-                            SessionPageCandidateSource::Cached(
-                                Box::new(session),
-                                cached.sidechain_count,
-                            ),
-                        )
-                    } else {
-                        known_dropped_candidates = known_dropped_candidates.saturating_add(1);
-                        (sort_key, SessionPageCandidateSource::KnownDropped)
-                    }
-                } else {
-                    known_dropped_candidates = known_dropped_candidates.saturating_add(1);
-                    (modified_sort_key, SessionPageCandidateSource::KnownDropped)
-                };
-
-                candidates.push(SessionPageCandidate { sort_key, source });
-                continue;
-            }
-
-            if current_size > cached.file_size {
-                if let Some(session) = cached.session.as_ref() {
-                    candidates.push(SessionPageCandidate {
-                        sort_key: modified_sort_key.max(session_sort_key(session)),
-                        source: SessionPageCandidateSource::Parse(path),
-                    });
-                    continue;
+        let key = path.to_string_lossy().into_owned();
+        let version = FileVersion::at(&path);
+        let cached = cache.entries.get(&key);
+        let (sort_key, source) = if let Some(entry) =
+            cached.filter(|entry| Some(entry.version) == version)
+        {
+            let session = entry.session.clone().and_then(|session| {
+                session_with_sidechain_filter(session, entry.sidechain_count, exclude, &superseded)
+            });
+            (
+                entry.page_sort_key,
+                session.map_or(SessionPageCandidateSource::KnownDropped, |session| {
+                    SessionPageCandidateSource::Cached(Box::new(session))
+                }),
+            )
+        } else {
+            let mut sort_key = modified_sort_key(version);
+            if let Some(entry) = cached.filter(|entry| {
+                version.is_some_and(|v| v.id == entry.version.id && v.len > entry.version.len)
+            }) {
+                if let Some(session) = &entry.session {
+                    sort_key = sort_key.max(session_sort_key(session));
                 }
             }
-        }
-
-        // No usable on-disk cache entry: fall back to the in-memory record of
-        // candidates an earlier page already parsed and dropped, so `total`
-        // stays cumulative even when the cache file could not be written.
-        if is_recorded_dropped_candidate(&project_path, &path_str, current_mtime, current_size) {
-            known_dropped_candidates = known_dropped_candidates.saturating_add(1);
-            candidates.push(SessionPageCandidate {
-                sort_key: modified_sort_key,
-                source: SessionPageCandidateSource::KnownDropped,
+            let dropped = version.is_some_and(|v| {
+                PAGE_DROPPED_CANDIDATES
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&key)
+                    == Some(&v)
             });
-            continue;
+            let source = if dropped {
+                SessionPageCandidateSource::KnownDropped
+            } else {
+                SessionPageCandidateSource::Parse(path, version)
+            };
+            (sort_key, source)
+        };
+        if matches!(source, SessionPageCandidateSource::KnownDropped) {
+            known_dropped_candidates += 1;
         }
-
         candidates.push(SessionPageCandidate {
-            sort_key: modified_sort_key,
-            source: SessionPageCandidateSource::Parse(path),
+            path: key,
+            sort_key,
+            source,
         });
     }
 
-    candidates.sort_by_key(|candidate| Reverse(candidate.sort_key));
-
+    // A page's membership must be stable even for copied logs and tied mtimes.
+    // Order within the returned window is still by actual conversation time.
+    candidates.sort_unstable_by(|a, b| {
+        b.sort_key
+            .cmp(&a.sort_key)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     let candidate_total = candidates.len();
+    let limit = page_limit.unwrap_or(candidate_total);
     let page_start_offset = offset.min(candidate_total);
     let mut next_offset = page_start_offset;
     let mut newly_dropped_candidates = 0usize;
-    let mut sessions: Vec<ClaudeSession> = Vec::with_capacity(limit);
+    let mut sessions: Vec<ClaudeSession> = Vec::with_capacity(limit.min(candidate_total));
 
     while sessions.len() < limit && next_offset < candidate_total {
-        let remaining_slots = limit - sessions.len();
-        let batch_end = next_offset
-            .saturating_add(remaining_slots)
-            .min(candidate_total);
-        let page_candidates: Vec<SessionPageCandidate> =
-            candidates[next_offset..batch_end].to_vec();
+        let batch_end = (next_offset + (limit - sessions.len())).min(candidate_total);
+        let batch = &mut candidates[next_offset..batch_end];
         next_offset = batch_end;
+        let parsed: Vec<_> = batch
+            .par_iter()
+            .map(|candidate| {
+                let SessionPageCandidateSource::Parse(path, version) = &candidate.source else {
+                    return Ok(None);
+                };
+                let resume = version.and_then(|v| cache.entries.get(&candidate.path)?.resume(v));
+                extract_session_metadata(path, &canonical_project_root, resume)
+            })
+            .collect();
 
-        let results: Vec<(SessionPageCandidateSource, Option<SessionExtractionResult>)> =
-            page_candidates
-                .into_par_iter()
-                .map(|candidate| match candidate.source {
-                    SessionPageCandidateSource::Cached(session, sidechain_count) => (
-                        SessionPageCandidateSource::Cached(session, sidechain_count),
-                        None,
-                    ),
-                    SessionPageCandidateSource::Parse(path) => {
-                        let result = extract_session_metadata_from_file(&path);
-                        (SessionPageCandidateSource::Parse(path), result)
-                    }
-                    SessionPageCandidateSource::KnownDropped => {
-                        (SessionPageCandidateSource::KnownDropped, None)
-                    }
-                })
-                .collect();
-
-        for (source, result_opt) in results {
+        for (candidate, result) in batch.iter_mut().zip(parsed) {
+            let source = std::mem::replace(
+                &mut candidate.source,
+                SessionPageCandidateSource::KnownDropped,
+            );
             match source {
-                SessionPageCandidateSource::Cached(session, sidechain_count) => {
-                    if let Some(session) = session_with_sidechain_filter(
-                        *session,
-                        sidechain_count,
-                        exclude,
-                        &superseded,
-                    ) {
-                        sessions.push(session);
-                    } else {
-                        newly_dropped_candidates = newly_dropped_candidates.saturating_add(1);
-                    }
-                }
+                SessionPageCandidateSource::Cached(session) => sessions.push(*session),
                 SessionPageCandidateSource::KnownDropped => {}
-                SessionPageCandidateSource::Parse(path) => {
-                    let path_str = path.to_string_lossy().to_string();
-                    let (modified_time, file_size, _) = metadata_sort_snapshot(&path);
-
-                    let (
-                        session_for_cache,
-                        sidechain_count,
-                        byte_offset,
-                        has_tool_use,
-                        has_errors,
-                        first_user_content,
-                        last_user_content,
-                        first_assistant_text,
-                        cached_rename_name,
-                    ) = match &result_opt {
-                        Some(result) => (
-                            Some(result.session.clone()),
-                            result.sidechain_count,
-                            result.final_byte_offset,
-                            result.has_tool_use,
-                            result.has_errors,
-                            result.first_user_content.clone(),
-                            result.last_user_content.clone(),
-                            result.first_assistant_text.clone(),
-                            result.rename_name.clone(),
-                        ),
-                        None => (None, 0, 0, false, false, None, None, None, None),
+                SessionPageCandidateSource::Parse(path, before) => {
+                    let Ok(result) = result else {
+                        newly_dropped_candidates += 1;
+                        continue;
                     };
-
-                    cache.entries.insert(
-                        path_str.clone(),
-                        CachedSessionMetadata {
-                            modified_time: modified_time.unwrap_or(0),
-                            file_size,
-                            last_byte_offset: byte_offset,
-                            session: session_for_cache,
-                            sidechain_count,
-                            has_tool_use,
-                            has_errors,
-                            first_user_content,
-                            last_user_content,
-                            first_assistant_text,
-                            rename_name: cached_rename_name,
-                        },
-                    );
-                    cache_updated = true;
-
-                    if let Some(result) = result_opt {
-                        clear_dropped_candidate(&project_path, &path_str);
-                        if let Some(session) = session_with_sidechain_filter(
-                            result.session,
-                            result.sidechain_count,
+                    // Never stamp a partial read with a later file version.
+                    let stable = before.filter(|v| {
+                        result.as_ref().is_none_or(|r| r.version == Some(*v))
+                            && FileVersion::at(&path) == Some(*v)
+                    });
+                    if let Some(version) = stable {
+                        let page_key = if cold_full_scan {
+                            result
+                                .as_ref()
+                                .map_or(candidate.sort_key, |r| session_sort_key(&r.session))
+                        } else {
+                            candidate.sort_key
+                        };
+                        cache.entries.insert(
+                            candidate.path.clone(),
+                            CachedSessionMetadata::from_result(version, page_key, result.as_ref()),
+                        );
+                        cache_updated = true;
+                        let mut dropped = PAGE_DROPPED_CANDIDATES
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if result.is_none() {
+                            dropped.put(candidate.path.clone(), version);
+                        } else {
+                            dropped.pop(&candidate.path);
+                        }
+                    }
+                    if let Some(session) = result.and_then(|r| {
+                        session_with_sidechain_filter(
+                            r.session,
+                            r.sidechain_count,
                             exclude,
                             &superseded,
-                        ) {
-                            sessions.push(session);
-                        } else {
-                            newly_dropped_candidates = newly_dropped_candidates.saturating_add(1);
-                        }
+                        )
+                    }) {
+                        sessions.push(session);
                     } else {
-                        record_dropped_candidate(
-                            &project_path,
-                            &path_str,
-                            modified_time,
-                            file_size,
-                        );
-                        newly_dropped_candidates = newly_dropped_candidates.saturating_add(1);
+                        newly_dropped_candidates += 1;
                     }
                 }
             }
@@ -1371,9 +1353,22 @@ fn load_project_sessions_page_blocking(
         .skip(next_offset)
         .any(|candidate| !matches!(candidate.source, SessionPageCandidateSource::KnownDropped));
 
-    sessions.sort_by_key(|session| Reverse(session_sort_key(session)));
+    sessions.sort_by_cached_key(|session| Reverse(session_sort_key(session)));
     propagate_session_summaries(&mut sessions);
 
+    // Once this traversal is complete, a fresh one can use actual message
+    // times everywhere, including for files copied with unrelated mtimes.
+    if page_limit.is_some() && !has_more {
+        for entry in cache.entries.values_mut() {
+            if let Some(session) = &entry.session {
+                let key = session_sort_key(session);
+                if entry.page_sort_key != key {
+                    entry.page_sort_key = key;
+                    cache_updated = true;
+                }
+            }
+        }
+    }
     if cache_updated {
         cache.version = CACHE_VERSION;
         save_cache(&project_path, &cache);
@@ -1382,6 +1377,7 @@ fn load_project_sessions_page_blocking(
     Ok(SessionPage {
         sessions,
         total,
+        subagent_count: None,
         offset,
         limit,
         next_offset,
@@ -1414,6 +1410,16 @@ pub fn find_project_session_by_path(
     let project_root = Path::new(project_path);
     if !project_root.is_absolute() {
         return Err("project_path must be an absolute path".to_string());
+    }
+    // A prompt-history session (#764) names no file: it is looked up in the
+    // prompt log of the project's Claude root.
+    if super::prompt_history::is_session_path(file_path) {
+        let in_project = Path::new(file_path).parent() == Some(project_root);
+        return if in_project {
+            Ok(super::prompt_history::find_session(file_path))
+        } else {
+            Err("file_path is outside the project".to_string())
+        };
     }
     let path = PathBuf::from(file_path);
     if !path.is_absolute() || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -1459,14 +1465,16 @@ pub fn find_project_session_by_path(
     // Same cache key form as the page loader (the caller's path, not the
     // canonical one).
     let path_str = path.to_string_lossy().to_string();
-    let (current_mtime, current_size, _) = metadata_sort_snapshot(&path);
+    let version = FileVersion::at(&path);
     let cached = load_cache(project_path)
         .entries
         .remove(&path_str)
-        .filter(|c| Some(c.modified_time) == current_mtime && c.file_size == current_size);
+        .filter(|c| Some(c.version) == version);
     let (session, sidechain_count) = match cached {
         Some(cached) => (cached.session, cached.sidechain_count),
-        None => match extract_session_metadata_from_file(&path) {
+        None => match extract_session_metadata(&path, &canonical_project_root, None)
+            .map_err(|error| format!("Failed to read session file: {error}"))?
+        {
             Some(result) => (Some(result.session), result.sidechain_count),
             None => (None, 0),
         },
@@ -1495,252 +1503,37 @@ pub async fn load_project_sessions(
     exclude_sidechain: Option<bool>,
 ) -> Result<Vec<ClaudeSession>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        load_project_sessions_blocking(project_path, exclude_sidechain)
+        load_project_sessions_blocking(project_path, exclude_sidechain.unwrap_or(false), 0, None)
+            .map(|page| page.sessions)
+            .unwrap_or_default()
     })
     .await
-    .map(Ok)
-    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(|e| format!("Task join error: {e}"))
 }
 
-/// The load itself. Separate from the command so the body stays at one indent
-/// level and the wrapper above is the only thing that had to change.
-///
-/// Infallible: a session file that cannot be read is skipped rather than
-/// failing the load. The command's `Result` is the IPC contract and stays; the
-/// `#[tauri::command]` attribute was hiding this from clippy.
-fn load_project_sessions_blocking(
-    project_path: String,
-    exclude_sidechain: Option<bool>,
-) -> Vec<ClaudeSession> {
-    #[cfg(debug_assertions)]
-    let start_time = std::time::Instant::now();
+const DERIVED_ID_PREFIX: &str = "cchv-line-";
 
-    let exclude = exclude_sidechain.unwrap_or(false);
-
-    // 1. Load existing cache
-    let mut cache = load_cache(&project_path);
-    let mut cache_updated = false;
-
-    // 2. Collect the session files: regular files only, no symlink below the
-    // project followed (`session_files`). A linked file would be read
-    // wherever it points; a directory named like a session used to stall
-    // this load, and a FIFO would block it.
-    let file_paths: Vec<PathBuf> = session_files::regular_session_files(Path::new(&project_path));
-
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "🔍 load_project_sessions: processing {} files",
-        file_paths.len()
-    );
-
-    // 3. Categorize files into: cached, incremental, full parse
-    let mut strategies: Vec<FileParseStrategy> = Vec::with_capacity(file_paths.len());
-    #[cfg(debug_assertions)]
-    let mut cache_hit_count = 0usize;
-    #[cfg(debug_assertions)]
-    let mut incremental_count = 0usize;
-    #[cfg(debug_assertions)]
-    let mut full_parse_count = 0usize;
-
-    for path in &file_paths {
-        let path_str = path.to_string_lossy().to_string();
-        let current_size = get_file_size(path).unwrap_or(0);
-        let current_mtime = get_modified_time(path);
-
-        if let Some(cached) = cache.entries.get(&path_str) {
-            // Check if file hasn't changed at all
-            if Some(cached.modified_time) == current_mtime && cached.file_size == current_size {
-                if let Some(ref session) = cached.session {
-                    #[cfg(debug_assertions)]
-                    {
-                        cache_hit_count += 1;
-                    }
-                    strategies.push(FileParseStrategy::UseCached(
-                        session.clone(),
-                        cached.sidechain_count,
-                    ));
-                    continue;
-                }
-            }
-
-            // Check if file grew (append-only) - use incremental parsing
-            if current_size > cached.file_size {
-                if let Some(session) = cached.session.as_ref() {
-                    #[cfg(debug_assertions)]
-                    {
-                        incremental_count += 1;
-                    }
-                    strategies.push(FileParseStrategy::Incremental(
-                        path.clone(),
-                        IncrementalParseState {
-                            start_offset: cached.last_byte_offset,
-                            message_count: session.message_count,
-                            sidechain_count: cached.sidechain_count,
-                            last_timestamp: Some(session.last_message_time.clone()),
-                            has_tool_use: cached.has_tool_use,
-                            has_errors: cached.has_errors,
-                            session_id: Some(session.actual_session_id.clone()),
-                            first_timestamp: Some(session.first_message_time.clone()),
-                            summary: session.summary.clone(),
-                            first_user_content: cached.first_user_content.clone(),
-                            last_user_content: cached.last_user_content.clone(),
-                            first_assistant_text: cached.first_assistant_text.clone(),
-                            rename_name: cached.rename_name.clone(),
-                            entrypoint: session.entrypoint.clone(),
-                            project_name: Some(session.project_name.clone()),
-                        },
-                    ));
-                    continue;
-                }
-            }
-        }
-
-        // New file or file was modified (not just appended) - full parse
-        #[cfg(debug_assertions)]
-        {
-            full_parse_count += 1;
-        }
-        strategies.push(FileParseStrategy::FullParse(path.clone()));
-    }
-
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "📦 Cache hits: {cache_hit_count}, incremental parsing: {incremental_count}, full parsing: {full_parse_count}"
-    );
-
-    // 4. Process strategies in parallel
-    let results: Vec<(FileParseStrategy, Option<SessionExtractionResult>)> = strategies
-        .into_par_iter()
-        .map(|strategy| match &strategy {
-            FileParseStrategy::UseCached(_, _) => (strategy, None),
-            FileParseStrategy::Incremental(path, state) => {
-                let result = extract_session_metadata_incremental(path, state.clone());
-                (strategy, result)
-            }
-            FileParseStrategy::FullParse(path) => {
-                let result = extract_session_metadata_from_file(path);
-                (strategy, result)
-            }
-        })
-        .collect();
-
-    // 5. Process results and update cache
-    let mut sessions: Vec<ClaudeSession> = Vec::with_capacity(results.len());
-
-    for (strategy, result_opt) in results {
-        match strategy {
-            FileParseStrategy::UseCached(session, sidechain_count) => {
-                let mut session_clone = session;
-                if exclude {
-                    session_clone.message_count =
-                        session_clone.message_count.saturating_sub(sidechain_count);
-                    if session_clone.message_count == 0 {
-                        continue;
-                    }
-                }
-                sessions.push(session_clone);
-            }
-            FileParseStrategy::Incremental(path, _) | FileParseStrategy::FullParse(path) => {
-                let path_str = path.to_string_lossy().to_string();
-                let mtime = get_modified_time(&path).unwrap_or(0);
-                let file_size = get_file_size(&path).unwrap_or(0);
-
-                let (
-                    session_for_cache,
-                    sidechain_count,
-                    byte_offset,
-                    has_tool_use,
-                    has_errors,
-                    first_user_content,
-                    last_user_content,
-                    first_assistant_text,
-                    cached_rename_name,
-                ) = match &result_opt {
-                    Some(result) => (
-                        Some(result.session.clone()),
-                        result.sidechain_count,
-                        result.final_byte_offset,
-                        result.has_tool_use,
-                        result.has_errors,
-                        result.first_user_content.clone(),
-                        result.last_user_content.clone(),
-                        result.first_assistant_text.clone(),
-                        result.rename_name.clone(),
-                    ),
-                    None => (None, 0, 0, false, false, None, None, None, None),
-                };
-
-                cache.entries.insert(
-                    path_str,
-                    CachedSessionMetadata {
-                        modified_time: mtime,
-                        file_size,
-                        last_byte_offset: byte_offset,
-                        session: session_for_cache,
-                        sidechain_count,
-                        has_tool_use,
-                        has_errors,
-                        first_user_content,
-                        last_user_content,
-                        first_assistant_text,
-                        rename_name: cached_rename_name,
-                    },
-                );
-                cache_updated = true;
-
-                if let Some(result) = result_opt {
-                    let mut session = result.session;
-                    if exclude {
-                        session.message_count =
-                            session.message_count.saturating_sub(result.sidechain_count);
-                        if session.message_count == 0 {
-                            continue;
-                        }
-                    }
-                    sessions.push(session);
-                }
-            }
-        }
-    }
-
-    // 6. Sort by last message time (conversation time) instead of filesystem modification time
-    sessions.sort_by(|a, b| b.last_message_time.cmp(&a.last_message_time));
-
-    // 7. Hide files that are a non-leaf link in some other session's resolved
-    // continuation chain (see `chain.rs`) — a Claude Code auto-continuation
-    // shows as one entry (the leaf, which now renders the full merged
-    // history) instead of one entry per file.
-    let superseded = super::chain::superseded_chain_paths(Path::new(&project_path));
-    if !superseded.is_empty() {
-        sessions.retain(|s| !superseded.contains(Path::new(&s.file_path)));
-    }
-
-    // 8. Summary propagation
-    propagate_session_summaries(&mut sessions);
-
-    // 9. Save updated cache
-    if cache_updated {
-        cache.version = CACHE_VERSION;
-        save_cache(&project_path, &cache);
-    }
-
-    #[cfg(debug_assertions)]
-    {
-        let elapsed = start_time.elapsed();
-        println!(
-            "📊 load_project_sessions performance: {} sessions, {}ms elapsed",
-            sessions.len(),
-            elapsed.as_millis()
-        );
-    }
-
-    sessions
+/// Claude Code also emits records without a UUID (e.g. cost-state).
+/// Identify the original bytes, before simd-json unescapes them in place.
+/// Byte positions agree across readers even when some skip blank lines.
+/// The file name distinguishes continuation files, without depending on
+/// the project's location. Only pay for hashing on records missing an ID.
+pub(super) fn derived_message_id(path: &Path, start: usize, raw: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(path.file_name().unwrap_or_default().as_encoded_bytes());
+    hash.update([0]);
+    // The whole-file reader keeps a final newline until another row
+    // arrives. Pagination and global search always omit the delimiter.
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    hash.update(raw.strip_suffix(b"\r").unwrap_or(raw));
+    format!("{DERIVED_ID_PREFIX}{start}-{:x}", hash.finalize())
 }
 
 /// Parse a single line into `ClaudeMessage` (with line number)
 #[allow(dead_code)] // Keep for fallback and tests
 fn parse_line_to_message(
-    line_num: usize,
+    path: &Path,
+    start: usize,
     line: &str,
     include_summary: bool,
 ) -> Option<ClaudeMessage> {
@@ -1748,7 +1541,8 @@ fn parse_line_to_message(
         return None;
     }
 
-    let log_entry: RawLogEntry = serde_json::from_str(line).ok()?;
+    let mut log_entry: RawLogEntry = serde_json::from_str(line).ok()?;
+    log_entry.promote_queued_prompt();
 
     // Skip meta messages (internal/command-related messages)
     if log_entry.is_meta.unwrap_or(false) {
@@ -1760,7 +1554,9 @@ fn parse_line_to_message(
             return None;
         }
         let summary_text = log_entry.summary?;
-        let uuid = log_entry.uuid.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let uuid = log_entry
+            .uuid
+            .unwrap_or_else(|| derived_message_id(path, start, line.as_bytes()));
 
         return Some(ClaudeMessage {
             uuid,
@@ -1773,32 +1569,7 @@ fn parse_line_to_message(
                 .unwrap_or_else(|| Utc::now().to_rfc3339()),
             message_type: "summary".to_string(),
             content: Some(serde_json::Value::String(summary_text)),
-            project_name: None,
-            tool_use: None,
-            tool_use_result: None,
-            is_sidechain: None,
-            usage: None,
-            role: None,
-            model: None,
-            stop_reason: None,
-            cost_usd: None,
-            duration_ms: None,
-            message_id: None,
-            snapshot: None,
-            is_snapshot_update: None,
-            data: None,
-            tool_use_id: None,
-            parent_tool_use_id: None,
-            operation: None,
-            subtype: None,
-            level: None,
-            hook_count: None,
-            hook_infos: None,
-            stop_reason_system: None,
-            prevented_continuation: None,
-            compact_metadata: None,
-            microcompact_metadata: None,
-            provider: None,
+            ..Default::default()
         });
     }
 
@@ -1809,7 +1580,7 @@ fn parse_line_to_message(
 
     let uuid = log_entry
         .uuid
-        .unwrap_or_else(|| format!("{}-line-{}", Uuid::new_v4(), line_num + 1));
+        .unwrap_or_else(|| derived_message_id(path, start, line.as_bytes()));
 
     let (role, message_id, model, stop_reason, usage) = if let Some(ref msg) = log_entry.message {
         (
@@ -1834,7 +1605,6 @@ fn parse_line_to_message(
             .unwrap_or_else(|| Utc::now().to_rfc3339()),
         message_type: log_entry.message_type,
         content: log_entry.message.map(|m| m.content).or(log_entry.content),
-        project_name: None,
         tool_use: log_entry.tool_use,
         tool_use_result: log_entry.tool_use_result,
         is_sidechain: log_entry.is_sidechain,
@@ -1859,26 +1629,30 @@ fn parse_line_to_message(
         prevented_continuation: log_entry.prevented_continuation,
         compact_metadata: log_entry.compact_metadata,
         microcompact_metadata: log_entry.microcompact_metadata,
-        provider: None,
+        ..Default::default()
     })
 }
 
 /// Parse a single line using simd-json for faster parsing
 /// Returns None if the line is empty or fails to parse
 fn parse_line_simd(
-    line_num: usize,
-    line: &mut [u8],
+    path: &Path,
+    start: usize,
+    raw: &[u8],
+    scratch: &mut Vec<u8>,
     include_summary: bool,
 ) -> Option<ClaudeMessage> {
-    if line
+    if raw
         .iter()
         .all(|&b| b == b' ' || b == b'\t' || b == b'\n' || b == b'\r')
     {
         return None;
     }
 
-    // Use simd_json for faster parsing
-    let log_entry: RawLogEntry = simd_json::serde::from_slice(line).ok()?;
+    scratch.clear();
+    scratch.extend_from_slice(raw);
+    let mut log_entry: RawLogEntry = simd_json::serde::from_slice(scratch).ok()?;
+    log_entry.promote_queued_prompt();
 
     // Skip meta messages
     if log_entry.is_meta.unwrap_or(false) {
@@ -1890,7 +1664,9 @@ fn parse_line_simd(
             return None;
         }
         let summary_text = log_entry.summary?;
-        let uuid = log_entry.uuid.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let uuid = log_entry
+            .uuid
+            .unwrap_or_else(|| derived_message_id(path, start, raw));
 
         return Some(ClaudeMessage {
             uuid,
@@ -1898,37 +1674,10 @@ fn parse_line_simd(
             session_id: log_entry
                 .session_id
                 .unwrap_or_else(|| "unknown-session".to_string()),
-            timestamp: log_entry
-                .timestamp
-                .unwrap_or_else(|| Utc::now().to_rfc3339()),
+            timestamp: log_entry.timestamp.unwrap_or_default(), // filled by fill_missing_timestamps
             message_type: "summary".to_string(),
             content: Some(serde_json::Value::String(summary_text)),
-            project_name: None,
-            tool_use: None,
-            tool_use_result: None,
-            is_sidechain: None,
-            usage: None,
-            role: None,
-            model: None,
-            stop_reason: None,
-            cost_usd: None,
-            duration_ms: None,
-            message_id: None,
-            snapshot: None,
-            is_snapshot_update: None,
-            data: None,
-            tool_use_id: None,
-            parent_tool_use_id: None,
-            operation: None,
-            subtype: None,
-            level: None,
-            hook_count: None,
-            hook_infos: None,
-            stop_reason_system: None,
-            prevented_continuation: None,
-            compact_metadata: None,
-            microcompact_metadata: None,
-            provider: None,
+            ..Default::default()
         });
     }
 
@@ -1939,7 +1688,7 @@ fn parse_line_simd(
 
     let uuid = log_entry
         .uuid
-        .unwrap_or_else(|| format!("{}-line-{}", Uuid::new_v4(), line_num + 1));
+        .unwrap_or_else(|| derived_message_id(path, start, raw));
 
     let (role, message_id, model, stop_reason, usage, extracted_tool_use) =
         if let Some(ref msg) = log_entry.message {
@@ -1972,12 +1721,9 @@ fn parse_line_simd(
         session_id: log_entry
             .session_id
             .unwrap_or_else(|| "unknown-session".to_string()),
-        timestamp: log_entry
-            .timestamp
-            .unwrap_or_else(|| Utc::now().to_rfc3339()),
+        timestamp: log_entry.timestamp.unwrap_or_default(), // filled by fill_missing_timestamps
         message_type: log_entry.message_type,
         content: log_entry.message.map(|m| m.content).or(log_entry.content),
-        project_name: None,
         tool_use: log_entry.tool_use.or(extracted_tool_use),
         tool_use_result: log_entry.tool_use_result,
         is_sidechain: log_entry.is_sidechain,
@@ -2002,7 +1748,7 @@ fn parse_line_simd(
         prevented_continuation: log_entry.prevented_continuation,
         compact_metadata: log_entry.compact_metadata,
         microcompact_metadata: log_entry.microcompact_metadata,
-        provider: None,
+        ..Default::default()
     })
 }
 
@@ -2011,6 +1757,10 @@ fn parse_line_simd(
 pub async fn load_session_messages(session_path: String) -> Result<Vec<ClaudeMessage>, String> {
     #[cfg(debug_assertions)]
     let start_time = std::time::Instant::now();
+    // A prompt-history session (#764) is read from the prompt log.
+    if super::prompt_history::is_session_path(&session_path) {
+        return super::prompt_history::load_messages(&session_path);
+    }
 
     // Resolve any cross-file continuation chain (see `chain.rs`) and load
     // every file in it, oldest first, so a session that Claude Code split
@@ -2056,7 +1806,7 @@ pub async fn load_session_messages(session_path: String) -> Result<Vec<ClaudeMes
 #[allow(unsafe_code)] // Required for mmap performance optimization
 fn load_all_messages_from_file(session_path: &Path) -> Result<Vec<ClaudeMessage>, String> {
     // Use memory-mapped file for faster I/O
-    let file = session_files::open_regular_file(session_path)
+    let file = session_files::open_history_file(session_path)
         .map_err(|e| format!("Failed to open session file: {e}"))?;
 
     // SAFETY: We're only reading the file, and the file handle is kept open
@@ -2072,32 +1822,49 @@ fn load_all_messages_from_file(session_path: &Path) -> Result<Vec<ClaudeMessage>
     let mut messages: Vec<(usize, ClaudeMessage)> = line_starts
         .par_iter()
         .enumerate()
-        .filter_map(|(line_num, &start)| {
+        .map_init(Vec::new, |scratch, (line_num, &start)| {
             let end = line_starts.get(line_num + 1).map_or(mmap.len(), |&e| e - 1);
             if start >= end {
                 return None;
             }
 
-            // Create a mutable copy for simd-json (it requires mutable slice)
-            let mut line_bytes = mmap[start..end].to_vec();
-
-            parse_line_simd(line_num, &mut line_bytes, false)
-                .filter(|msg| {
-                    if is_system_message_type(&msg.message_type) {
-                        return false;
-                    }
-                    if msg.message_type == "system" {
-                        return !is_hidden_system_subtype(msg.subtype.as_deref());
-                    }
-                    true
-                })
+            parse_viewer_line(session_path, start, &mmap[start..end], scratch)
                 .map(|msg| (line_num, msg))
         })
+        .flatten_iter()
         .collect();
 
     // Sort by line number to maintain original order
     messages.sort_by_key(|(line_num, _)| *line_num);
+    let line_at = |i: usize| {
+        let end = line_starts.get(i + 1).map_or(mmap.len(), |&e| e - 1);
+        &mmap[line_starts[i]..end]
+    };
+    fill_missing_timestamps(line_starts.len(), line_at, &mut messages);
     Ok(messages.into_iter().map(|(_, msg)| msg).collect())
+}
+
+/// One line of a Claude Code-format transcript as the viewer shows it: the
+/// parsed message, or `None` for a line the viewer hides (bookkeeping
+/// records, hidden system subtypes, meta lines, a summary). Shared with the
+/// providers that write this format (Qoder) so their messages are built and
+/// filtered exactly as Claude's are. An empty `timestamp` is left for
+/// [`fill_missing_timestamps`].
+pub(crate) fn parse_viewer_line(
+    path: &Path,
+    start: usize,
+    raw: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Option<ClaudeMessage> {
+    parse_line_simd(path, start, raw, scratch, false).filter(|msg| {
+        if is_system_message_type(&msg.message_type) {
+            return false;
+        }
+        if msg.message_type == "system" {
+            return !is_hidden_system_subtype(msg.subtype.as_deref());
+        }
+        true
+    })
 }
 
 // ============================================================================
@@ -2206,6 +1973,117 @@ fn kilo_subagents(session_path: &str) -> Vec<SubagentSession> {
         .collect()
 }
 
+/// Whether `session_path` is another provider's session file: subagent
+/// transcripts are kept beside Claude sessions, and beside Qoder's (which
+/// writes the same `<session>/subagents/` layout), only; any other file is
+/// answered with no subagents and never opened (#643).
+pub(crate) fn is_other_provider_session_file(session_path: &str) -> bool {
+    !session_path.contains("://")
+        && !crate::commands::stats::is_claude_session_path(session_path)
+        && !crate::providers::qoder::is_session_path(session_path)
+}
+
+/// Subagent rows for a `zcode://<directory>#<session_id>` parent: the
+/// `subagent_child` sessions Z Code keeps in its SQLite store (#761), each
+/// addressed by its own `zcode://` id so the panel opens it through the same
+/// reader as any Z Code session. A path without a session id has none.
+fn zcode_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String> {
+    let Some((directory, _)) = session_path
+        .strip_prefix("zcode://")
+        .and_then(|rest| rest.rsplit_once('#'))
+    else {
+        return Ok(Vec::new());
+    };
+
+    Ok(crate::providers::zcode::load_child_sessions(session_path)?
+        .into_iter()
+        .map(|child| SubagentSession {
+            file_path: format!("zcode://{directory}#{}", child.id),
+            agent_id: child.id,
+            message_count: child.message_count,
+            file_size: 0,
+            first_message_time: Some(child.created_at),
+            last_message_time: Some(child.updated_at),
+            summary: (!child.title.trim().is_empty()).then_some(child.title),
+            tool_use_id: None,
+            workflow_run_id: None,
+        })
+        .collect())
+}
+
+/// Subagent rows for a `crush://<project_dir>#<session_id>` parent: the runs
+/// `agent_dispatch` / `agentic_fetch` stored as child sessions (#848), each
+/// addressed by its own `crush://` id so the panel opens it through the same
+/// reader as any Crush session. The run's id ends in the spawning tool call's
+/// id, which links the panel entry to that call. A path without a session id
+/// has none.
+fn crush_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String> {
+    let Some((project_dir, _)) = session_path
+        .strip_prefix("crush://")
+        .and_then(|rest| rest.rsplit_once('#'))
+    else {
+        return Ok(Vec::new());
+    };
+
+    Ok(crate::providers::crush::load_child_sessions(session_path)?
+        .into_iter()
+        .map(|child| SubagentSession {
+            file_path: format!("crush://{project_dir}#{}", child.id),
+            tool_use_id: crate::providers::crush::spawning_tool_call_id(&child.id)
+                .map(str::to_string),
+            agent_id: child.id,
+            message_count: child.message_count,
+            file_size: 0,
+            first_message_time: Some(child.created_at),
+            last_message_time: Some(child.updated_at),
+            summary: (!child.title.trim().is_empty()).then_some(child.title),
+            workflow_run_id: None,
+        })
+        .collect())
+}
+
+/// Subagent rows for a `zed://<thread_id>` parent: the threads its
+/// `spawn_agent` calls started (#855), each addressed by its own `zed://` id
+/// so the panel opens it through the same reader as any Zed thread, and
+/// linked to the call whose result names it.
+fn zed_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String> {
+    Ok(crate::providers::zed::load_subagents(session_path)?
+        .into_iter()
+        .map(|sub| SubagentSession {
+            file_path: format!("zed://{}", sub.session.id),
+            tool_use_id: sub.tool_use_id,
+            agent_id: sub.session.id,
+            message_count: sub.session.message_count,
+            file_size: 0,
+            first_message_time: Some(sub.session.created_at),
+            last_message_time: Some(sub.session.updated_at),
+            summary: (!sub.session.title.trim().is_empty()).then_some(sub.session.title),
+            workflow_run_id: None,
+        })
+        .collect())
+}
+
+/// Subagent rows for a Copilot CLI / Desktop `events.jsonl`: the `task` runs
+/// Copilot writes into the same file, tagged with an `agentId` (#853). Each
+/// opens as `<events.jsonl>#agent=<agentId>` through the Copilot reader and
+/// is linked to the `task` call that started it.
+fn copilot_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String> {
+    Ok(crate::providers::copilot_cli::load_subagents(session_path)?
+        .into_iter()
+        .map(|run| SubagentSession {
+            file_path: run.file_path,
+            tool_use_id: run.tool_call_id,
+            agent_id: run.agent_id,
+            message_count: run.message_count,
+            file_size: 0,
+            first_message_time: run.first_message_time,
+            last_message_time: run.last_message_time,
+            summary: run.title,
+            workflow_run_id: None,
+        })
+        .collect())
+}
+
 /// Returns subagent sessions for a given parent session file.
 #[tauri::command]
 pub async fn get_session_subagents(session_path: String) -> Result<Vec<SubagentSession>, String> {
@@ -2220,8 +2098,39 @@ pub async fn get_session_subagents(session_path: String) -> Result<Vec<SubagentS
         return Ok(kilo_subagents(&session_path));
     }
 
+    if session_path.starts_with("zcode://") {
+        return zcode_subagents(&session_path);
+    }
+
+    if session_path.starts_with("crush://") {
+        return crush_subagents(&session_path);
+    }
+
+    if session_path.starts_with("zed://") {
+        return zed_subagents(&session_path);
+    }
+
+    if crate::providers::copilot_cli::is_session_path(&session_path) {
+        return copilot_subagents(&session_path);
+    }
+
+    // Other providers' files, and prompt-history sessions (#764): only the
+    // prompts survive, no subagent run.
+    if is_other_provider_session_file(&session_path)
+        || super::prompt_history::is_session_path(&session_path)
+    {
+        return Ok(Vec::new());
+    }
+
     let path = PathBuf::from(&session_path);
     if !path.is_absolute() {
+        // Providers that keep conversations in a database mint opaque ids
+        // (`cursor://…`, `forgecode-db://…`) instead of files. They
+        // have no on-disk subagent folder to scan, so no subagents is the
+        // correct answer rather than a path error shown on every selection.
+        if session_path.contains("://") {
+            return Ok(Vec::new());
+        }
         return Err("session_path must be an absolute path".to_string());
     }
     // Regular files only, never through a symlinked folder
@@ -2232,6 +2141,9 @@ pub async fn get_session_subagents(session_path: String) -> Result<Vec<SubagentS
     if subagent_files.is_empty() {
         return Ok(Vec::new());
     }
+    // Each transcript and its meta file is read inside the session's folder
+    // (`session_files::open_session_file`).
+    let root = session_files::own_folder(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 
     let mut sessions: Vec<SubagentSession> = Vec::new();
     for sa_path in subagent_files {
@@ -2247,16 +2159,15 @@ pub async fn get_session_subagents(session_path: String) -> Result<Vec<SubagentS
             .unwrap_or(&file_name)
             .to_string();
 
-        let file_size = fs::metadata(&sa_path).map(|m| m.len()).unwrap_or(0);
-
         // Quick scan: first and last lines + line count
-        let (message_count, first_time, last_time, summary) = extract_subagent_metadata(&sa_path);
+        let (file_size, message_count, first_time, last_time, summary) =
+            extract_subagent_metadata(&sa_path, &root);
 
         // Newer Claude Code persists the spawning Task tool_use id in a sibling
         // `agent-<id>.meta.json`. Read it so multi-subagent sessions can map a click
         // to the right file (#288); older sessions have no meta file -> None.
         let meta_path = sa_path.with_file_name(format!("{file_name}.meta.json"));
-        let tool_use_id = read_subagent_tool_use_id(&meta_path);
+        let tool_use_id = read_subagent_tool_use_id(&meta_path, &root);
         let workflow_run_id = workflow_run_id_for(&sa_path);
 
         sessions.push(SubagentSession {
@@ -2279,15 +2190,14 @@ pub async fn get_session_subagents(session_path: String) -> Result<Vec<SubagentS
 }
 
 /// Read the `toolUseId` from a subagent's sibling `agent-<id>.meta.json`.
-/// Returns `None` if the file is missing, a symlink, unreadable, or has no
-/// non-empty `toolUseId` — all non-fatal, so a subagent without a meta file still
-/// lists. The symlink guard mirrors the session-path hardening.
-fn read_subagent_tool_use_id(meta_path: &std::path::Path) -> Option<String> {
-    let meta = std::fs::symlink_metadata(meta_path).ok()?;
-    if meta.file_type().is_symlink() {
-        return None;
-    }
-    let content = std::fs::read_to_string(meta_path).ok()?;
+/// Returns `None` if the file is missing, a symlink, not a regular file,
+/// unreadable, or has no non-empty `toolUseId` — all non-fatal, so a subagent
+/// without a meta file still lists. It is read inside `root` like the
+/// transcripts (`session_files::open_session_file`).
+fn read_subagent_tool_use_id(meta_path: &Path, root: &Path) -> Option<String> {
+    let (mut file, _) = session_files::open_session_file(meta_path, root).ok()?;
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content).ok()?;
 
     #[derive(serde::Deserialize)]
     struct SubagentMeta {
@@ -2299,19 +2209,23 @@ fn read_subagent_tool_use_id(meta_path: &std::path::Path) -> Option<String> {
     parsed.tool_use_id.filter(|s| !s.is_empty())
 }
 
-/// Metadata extraction from a subagent JSONL file.
+/// Metadata extraction from a subagent JSONL file, read inside `root`.
 ///
 /// Scans all lines to count messages, extract first/last timestamps, and find
-/// the first user message content as a summary.
+/// the first user message content as a summary. Only lines the viewer shows
+/// count (`is_viewer_visible_line`, sidechain lines included, since every
+/// conversation line of a subagent transcript is one), so the "N messages"
+/// label matches what opening the transcript loads. The size is the opened
+/// file's own; a file that cannot be opened lists as empty.
 fn extract_subagent_metadata(
     path: &PathBuf,
-) -> (usize, Option<String>, Option<String>, Option<String>) {
-    let file = match session_files::open_regular_file(path) {
-        Ok(f) => f,
-        Err(_) => return (0, None, None, None),
+    root: &Path,
+) -> (u64, usize, Option<String>, Option<String>, Option<String>) {
+    let Ok((file, metadata)) = session_files::open_session_file(path, root) else {
+        return (0, 0, None, None, None);
     };
     let reader = std::io::BufReader::new(file);
-    let mut line_count: usize = 0;
+    let mut message_count: usize = 0;
     let mut first_time: Option<String> = None;
     let mut last_time: Option<String> = None;
     let mut summary: Option<String> = None;
@@ -2320,14 +2234,20 @@ fn extract_subagent_metadata(
         if line.trim().is_empty() {
             continue;
         }
-        line_count += 1;
 
         // Parse only the fields we need with a minimal struct
         #[derive(serde::Deserialize)]
         struct MinimalEntry {
             timestamp: Option<String>,
+            #[serde(rename = "sessionId")]
+            session_id: Option<String>,
             #[serde(rename = "type")]
             msg_type: Option<String>,
+            subtype: Option<String>,
+            #[serde(rename = "isSidechain")]
+            is_sidechain: Option<bool>,
+            #[serde(rename = "isMeta")]
+            is_meta: Option<bool>,
             message: Option<MinimalMessage>,
         }
         #[derive(serde::Deserialize)]
@@ -2337,6 +2257,21 @@ fn extract_subagent_metadata(
         }
 
         if let Ok(entry) = serde_json::from_str::<MinimalEntry>(&line) {
+            let visible = entry.msg_type.as_deref().is_some_and(|msg_type| {
+                is_viewer_visible_line(
+                    msg_type,
+                    entry.subtype.as_deref(),
+                    entry.is_sidechain,
+                    entry.is_meta,
+                    entry.session_id.is_some() || entry.timestamp.is_some(),
+                    false,
+                )
+            });
+            if !visible {
+                continue;
+            }
+            message_count += 1;
+
             if let Some(ref ts) = entry.timestamp {
                 if first_time.is_none() {
                     first_time = Some(ts.clone());
@@ -2365,18 +2300,33 @@ fn extract_subagent_metadata(
         }
     }
 
-    (line_count, first_time, last_time, summary)
+    (
+        metadata.len(),
+        message_count,
+        first_time,
+        last_time,
+        summary,
+    )
 }
 
 /// Shared viewer-visibility rules for a classified JSONL line.
 /// Must stay in sync with the filtering in `load_session_messages`.
-fn is_viewer_visible_line(
+///
+/// `has_session_or_timestamp`: whether the line carries `sessionId` or
+/// `timestamp`. The parser drops a line with neither (a forked agent's
+/// `fork-context-ref`, for one), so counting it would leave a total that no
+/// page can reach, and `has_more` would stay true (#768).
+pub(crate) fn is_viewer_visible_line(
     message_type: &str,
     subtype: Option<&str>,
     is_sidechain: Option<bool>,
     is_meta: Option<bool>,
+    has_session_or_timestamp: bool,
     exclude_sidechain: bool,
 ) -> bool {
+    if !has_session_or_timestamp {
+        return false;
+    }
     if message_type == "summary" {
         return false;
     }
@@ -2397,6 +2347,14 @@ fn is_viewer_visible_line(
 
 /// Fast line classifier for simd-json (mutable slice)
 fn classify_line_fast(line: &[u8], exclude_sidechain: bool) -> bool {
+    classify_line_with_buffer(line, exclude_sidechain, &mut Vec::new())
+}
+
+pub(super) fn classify_line_with_buffer(
+    line: &[u8],
+    exclude_sidechain: bool,
+    scratch: &mut Vec<u8>,
+) -> bool {
     if line
         .iter()
         .all(|&b| b == b' ' || b == b'\t' || b == b'\n' || b == b'\r')
@@ -2405,175 +2363,166 @@ fn classify_line_fast(line: &[u8], exclude_sidechain: bool) -> bool {
     }
 
     // Try fast simd-json parsing with minimal struct
-    let mut line_copy = line.to_vec();
-    if let Ok(classifier) = simd_json::serde::from_slice::<LineClassifier>(&mut line_copy) {
+    scratch.clear();
+    scratch.extend_from_slice(line);
+    if let Ok(classifier) = simd_json::serde::from_slice::<LineClassifier>(scratch) {
         return is_viewer_visible_line(
             &classifier.message_type,
             classifier.subtype.as_deref(),
             classifier.is_sidechain,
             classifier.is_meta,
+            classifier.session_id.is_some() || classifier.timestamp.is_some(),
             exclude_sidechain,
         );
     }
     false
 }
 
-/// Minimal classifier that also captures the message uuid.
-/// Used only by `get_session_message_offset` — keeping it separate from
-/// `LineClassifier` avoids a per-line String allocation on the hot
-/// classification path of the paginated loader.
-#[derive(serde::Deserialize)]
-struct LineUuidClassifier {
-    #[serde(rename = "type")]
-    message_type: String,
-    subtype: Option<String>,
-    #[serde(rename = "isSidechain")]
-    is_sidechain: Option<bool>,
-    #[serde(rename = "isMeta")]
-    is_meta: Option<bool>,
-    uuid: Option<String>,
+/// Whether one raw JSONL line is a message the viewer shows, by the same
+/// classifier the paginated loader counts with. Shared with the archive
+/// counts so an archived session or subagent reports the messages opening it
+/// would show (#773). `exclude_sidechain` mirrors the viewer's sidechain
+/// filter: a main session hides sidechain lines by default, while every
+/// conversation line of a subagent transcript is one and must count.
+pub(crate) fn is_viewer_visible_jsonl_line(line: &str, exclude_sidechain: bool) -> bool {
+    classify_line_fast(line.as_bytes(), exclude_sidechain)
 }
 
-/// Find how far from the NEWEST viewer-visible message a uuid sits.
-/// Returns `Some(0)` for the newest visible message, `Some(n)` when `n`
-/// visible messages are newer than it, and `None` when the uuid is absent.
-/// Loading a chat-style window with `offset = 0, limit = n + 1` therefore
-/// guarantees the message is inside the window.
-///
-/// Iterates newest → oldest so deep links to recent messages exit early.
-#[allow(unsafe_code)] // Required for mmap performance optimization
+/// Find a UUID in exactly the same pre-merge index space as pagination.
+/// A reference to the UUID in a tool payload or parent field is not a hit.
 pub fn get_session_message_offset(
     session_path: String,
     message_uuid: String,
     exclude_sidechain: Option<bool>,
 ) -> Result<Option<usize>, String> {
-    let file = session_files::open_regular_file(Path::new(&session_path))
-        .map_err(|e| format!("Failed to open session file: {e}"))?;
-
-    // SAFETY: We're only reading the file, and the file handle is kept open
-    // for the duration of the mmap's lifetime. No concurrent modifications expected
-    // as session files are append-only by Claude.
-    let mmap = unsafe { Mmap::map(&file) }
-        .map_err(|e| format!("Failed to memory-map session file: {e}"))?;
-
-    let exclude = exclude_sidechain.unwrap_or(false);
-    let line_ranges = find_line_ranges(&mmap);
-
-    let mut newer_visible = 0usize;
-    for &(start, end) in line_ranges.iter().rev() {
-        let line = &mmap[start..end];
-        if line
-            .iter()
-            .all(|&b| b == b' ' || b == b'\t' || b == b'\n' || b == b'\r')
-        {
-            continue;
-        }
-
-        let mut line_copy = line.to_vec();
-        let Ok(classifier) = simd_json::serde::from_slice::<LineUuidClassifier>(&mut line_copy)
-        else {
-            continue;
-        };
-        if !is_viewer_visible_line(
-            &classifier.message_type,
-            classifier.subtype.as_deref(),
-            classifier.is_sidechain,
-            classifier.is_meta,
-            exclude,
-        ) {
-            continue;
-        }
-
-        if classifier.uuid.as_deref() == Some(message_uuid.as_str()) {
-            return Ok(Some(newer_visible));
-        }
-        newer_visible += 1;
+    if super::prompt_history::is_session_path(&session_path) {
+        return super::prompt_history::message_offset(&session_path, &message_uuid);
+    }
+    #[derive(serde::Deserialize)]
+    struct MessageId {
+        uuid: String,
     }
 
+    let exclude = exclude_sidechain.unwrap_or(false);
+    let chain = super::chain::resolve_session_chain(Path::new(&session_path));
+    let derived_start = message_uuid
+        .strip_prefix(DERIVED_ID_PREFIX)
+        .and_then(|s| s.split_once('-'))
+        .and_then(|(start, _)| start.parse::<usize>().ok());
+    let needle = memchr::memmem::Finder::new(message_uuid.as_bytes());
+    let mut newer = 0;
+    for (i, path) in chain.iter().rev().enumerate() {
+        let (data, index) = match super::message_index::open(path, exclude) {
+            Ok(opened) => opened,
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => continue, // Same unreadable predecessors skipped by the page reader.
+        };
+        // Resolve a derived ID directly in the filtered index. Validate the
+        // original bytes to reject stale rows and unrelated predecessors.
+        // On a miss still look for a real UUID with the same spelling.
+        if let Some(pos) = derived_start.and_then(|start| {
+            index
+                .visible
+                .binary_search_by_key(&start, |&line| index.ranges[line].0)
+                .ok()
+        }) {
+            let (start, end) = index.ranges[index.visible[pos]];
+            if parse_viewer_line(path, start, &data[start..end], &mut Vec::new())
+                .is_some_and(|row| row.uuid == message_uuid)
+            {
+                return Ok(Some(newer + index.visible.len() - 1 - pos));
+            }
+        }
+        for (position, &line) in index.visible.iter().rev().enumerate() {
+            let (start, end) = index.ranges[line];
+            let raw = &data[start..end];
+            // Escaped UUIDs must still be decoded, even on a raw miss.
+            if (needle.find(raw).is_some() || memchr::memchr(b'\\', raw).is_some())
+                && serde_json::from_slice::<MessageId>(raw).is_ok_and(|id| id.uuid == message_uuid)
+            {
+                return Ok(Some(newer + position));
+            }
+        }
+        newer += index.visible.len();
+    }
     Ok(None)
 }
 
 /// Load a chat-style window of messages from a SINGLE file (the pre-chain
-/// pagination algorithm, unchanged). `offset_from_end` counts messages
-/// already consumed from the newest end of this file.
+/// pagination algorithm). `offset_from_end` counts classified lines already
+/// consumed from the newest end of this file.
 ///
-/// Returns the window's messages (oldest-to-newest), this file's own total
-/// viewer-visible message count, and whether the window reached line 0 of
-/// the file (i.e. there is nothing older left to read from this file).
-#[allow(unsafe_code)] // Required for mmap performance optimization
+/// A classified line that fails the full parse is still consumed. Advance
+/// by that count even if the page yielded no messages (#771).
 fn load_message_window_from_file(
     session_path: &Path,
     offset_from_end: usize,
     limit: usize,
     exclude: bool,
-) -> Result<(Vec<ClaudeMessage>, usize, bool), String> {
-    let file = session_files::open_regular_file(session_path)
-        .map_err(|e| format!("Failed to open session file: {e}"))?;
-
-    // SAFETY: We're only reading the file, and the file handle is kept open
-    // for the duration of the mmap's lifetime. No concurrent modifications expected
-    // as session files are append-only by Claude.
-    let mmap = unsafe { Mmap::map(&file) }
-        .map_err(|e| format!("Failed to memory-map session file: {e}"))?;
-
-    let line_ranges = find_line_ranges(&mmap);
-
-    let valid_indices: Vec<usize> = line_ranges
-        .iter()
-        .enumerate()
-        .filter(|(_, &(start, end))| classify_line_fast(&mmap[start..end], exclude))
-        .map(|(idx, _)| idx)
-        .collect();
-
+) -> Result<MessagePage, String> {
+    let (mmap, index) = super::message_index::open(session_path, exclude)?;
+    let line_ranges = &index.ranges;
+    let valid_indices = &index.visible;
     let total_count = valid_indices.len();
-    if total_count == 0 || offset_from_end >= total_count {
-        return Ok((vec![], total_count, offset_from_end >= total_count));
-    }
-
-    let remaining_messages = total_count - offset_from_end;
+    let remaining_messages = total_count.saturating_sub(offset_from_end);
     let messages_to_load = limit.min(remaining_messages);
-    let start_idx = total_count - offset_from_end - messages_to_load;
-    let end_idx = total_count - offset_from_end;
+    let start_idx = remaining_messages - messages_to_load;
+    let end_idx = remaining_messages;
 
     let target_indices = &valid_indices[start_idx..end_idx];
     let mut parsed: Vec<(usize, ClaudeMessage)> = target_indices
         .par_iter()
-        .filter_map(|&range_idx| {
+        .map_init(Vec::new, |scratch, &range_idx| {
             let (start, end) = line_ranges[range_idx];
-            let mut line_bytes = mmap[start..end].to_vec();
-            let msg = parse_line_simd(range_idx, &mut line_bytes, false)?;
+            let msg = parse_line_simd(session_path, start, &mmap[start..end], scratch, false)?;
             Some((range_idx, msg))
         })
+        .flatten_iter()
         .collect();
 
     parsed.sort_by_key(|(line_num, _)| *line_num);
+    let line_at = |i: usize| {
+        let (start, end) = line_ranges[i];
+        &mmap[start..end]
+    };
+    fill_missing_timestamps(line_ranges.len(), line_at, &mut parsed);
     let messages: Vec<ClaudeMessage> = parsed.into_iter().map(|(_, msg)| msg).collect();
 
-    Ok((messages, total_count, start_idx == 0))
+    let next_offset = offset_from_end + messages_to_load;
+    let max_page = crate::commands::multi_provider::MAX_MESSAGE_PAGE_LIMIT;
+    if offset_from_end <= max_page && next_offset > max_page {
+        index.remember_prefix(&mmap);
+    }
+    Ok(MessagePage {
+        messages,
+        total_count,
+        has_more: next_offset < total_count,
+        next_offset,
+        revision: Some(index.revision.clone()),
+    })
 }
 
-/// Count viewer-visible messages in a single file (the pre-chain algorithm).
-#[allow(unsafe_code)] // Required for mmap performance optimization
+/// Count viewer-visible messages without decoding the page payload.
 fn count_valid_messages_in_file(session_path: &Path, exclude: bool) -> Result<usize, String> {
-    let file = session_files::open_regular_file(session_path)
-        .map_err(|e| format!("Failed to open session file: {e}"))?;
-
-    // SAFETY: We're only reading the file, and the file handle is kept open
-    // for the duration of the mmap's lifetime. No concurrent modifications expected
-    // as session files are append-only by Claude.
-    let mmap = unsafe { Mmap::map(&file) }
-        .map_err(|e| format!("Failed to memory-map session file: {e}"))?;
-
-    let line_ranges = find_line_ranges(&mmap);
-    Ok(line_ranges
-        .par_iter()
-        .filter(|&&(start, end)| classify_line_fast(&mmap[start..end], exclude))
-        .count())
+    let (_, index) = super::message_index::open(session_path, exclude)?;
+    Ok(index.visible.len())
 }
 
 #[tauri::command]
-#[allow(unsafe_code)] // Required for mmap performance optimization
 pub async fn load_session_messages_paginated(
+    session_path: String,
+    offset: usize,
+    limit: usize,
+    exclude_sidechain: Option<bool>,
+) -> Result<MessagePage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        load_session_messages_paginated_blocking(session_path, offset, limit, exclude_sidechain)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn load_session_messages_paginated_blocking(
     session_path: String,
     offset: usize,
     limit: usize,
@@ -2582,26 +2531,27 @@ pub async fn load_session_messages_paginated(
     #[cfg(debug_assertions)]
     let start_time = std::time::Instant::now();
 
+    // A prompt-history session (#764): no sidechain to exclude.
+    if super::prompt_history::is_session_path(&session_path) {
+        return super::prompt_history::message_page(&session_path, offset, limit);
+    }
+
     let exclude = exclude_sidechain.unwrap_or(false);
     let chain = super::chain::resolve_session_chain(Path::new(&session_path));
 
+    // `offset`, `next_offset` and `total_count` all count classified lines
+    // (see `MessagePage`). `next_offset` advances by the lines a page
+    // consumed, not the messages it returned: a line that passes the fast
+    // classifier but fails the full parse still moves the cursor, so paging
+    // always terminates and never repeats a window (#771).
     let page = if chain.len() <= 1 {
-        // Common case: no cross-file continuation. Same algorithm and
-        // performance characteristics as before this feature existed.
-        let (messages, total_count, _) =
-            load_message_window_from_file(Path::new(&session_path), offset, limit, exclude)?;
-        let next_offset = offset + messages.len();
-        MessagePage {
-            messages,
-            total_count,
-            has_more: next_offset < total_count,
-            next_offset,
-        }
+        load_message_window_from_file(Path::new(&session_path), offset, limit, exclude)?
     } else {
         // Chained session: walk the files newest -> oldest, consuming the
         // requested chat-style window, then present them oldest -> newest.
         let mut skip = offset;
         let mut remaining = limit;
+        let mut consumed_total = 0usize;
         let mut chunks: Vec<Vec<ClaudeMessage>> = Vec::new();
         let mut total_count = 0usize;
 
@@ -2618,7 +2568,7 @@ pub async fn load_session_messages_paginated(
                 requested_limit,
                 exclude,
             );
-            let (messages, file_total, _) = match result {
+            let file_page = match result {
                 Ok(result) => result,
                 Err(error) if is_leaf => return Err(error),
                 Err(error) => {
@@ -2630,6 +2580,8 @@ pub async fn load_session_messages_paginated(
                 }
             };
 
+            let file_total = file_page.total_count;
+            let consumed = file_page.next_offset - requested_offset;
             total_count += file_total;
             if remaining == 0 {
                 continue;
@@ -2638,15 +2590,17 @@ pub async fn load_session_messages_paginated(
                 skip -= file_total;
                 continue;
             }
-            remaining -= messages.len();
-            chunks.push(messages);
+            remaining -= consumed;
+            consumed_total += consumed;
+            chunks.push(file_page.messages);
             skip = 0;
         }
 
         chunks.reverse();
         let messages: Vec<ClaudeMessage> = chunks.into_iter().flatten().collect();
-        let next_offset = offset + messages.len();
+        let next_offset = offset + consumed_total;
         MessagePage {
+            revision: None,
             messages,
             total_count,
             has_more: next_offset < total_count,
@@ -2661,6 +2615,7 @@ pub async fn load_session_messages_paginated(
                  page.messages.len(), page.total_count, chain.len(), elapsed.as_millis());
     }
 
+    crate::commands::watcher::recent::viewed(&session_path);
     Ok(page)
 }
 
@@ -2669,6 +2624,20 @@ pub async fn get_session_message_count(
     session_path: String,
     exclude_sidechain: Option<bool>,
 ) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_session_message_count_blocking(session_path, exclude_sidechain)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn get_session_message_count_blocking(
+    session_path: String,
+    exclude_sidechain: Option<bool>,
+) -> Result<usize, String> {
+    if super::prompt_history::is_session_path(&session_path) {
+        return super::prompt_history::load_messages(&session_path).map(|messages| messages.len());
+    }
     let exclude = exclude_sidechain.unwrap_or(false);
     let chain = super::chain::resolve_session_chain(Path::new(&session_path));
 
@@ -2695,6 +2664,7 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::path::PathBuf;
+    use std::time::SystemTime;
     use tempfile::TempDir;
 
     fn create_test_jsonl_file(dir: &TempDir, filename: &str, content: &str) -> PathBuf {
@@ -2762,6 +2732,277 @@ mod tests {
             .unwrap();
         let types: Vec<&str> = messages.iter().map(|m| m.message_type.as_str()).collect();
         assert_eq!(types, vec!["user", "assistant"]);
+    }
+
+    /// A message typed while Claude Code is working is an `attachment` line
+    /// (#815): it loads as a user message with its text; a queued task
+    /// notification is not user input and stays an attachment.
+    #[tokio::test]
+    async fn test_load_session_messages_shows_queued_prompt_as_user() {
+        let temp_dir = TempDir::new().unwrap();
+        let queued = r#"{"type":"attachment","uuid":"q1","parentUuid":"uuid-2","sessionId":"session-1","timestamp":"2025-06-26T10:01:30Z","attachment":{"type":"queued_command","prompt":"also check database B","commandMode":"prompt","origin":{"kind":"human"},"humanTurn":true}}"#;
+        let notification = r#"{"type":"attachment","uuid":"q2","parentUuid":"q1","sessionId":"session-1","timestamp":"2025-06-26T10:01:40Z","attachment":{"type":"queued_command","prompt":"<task-notification>done</task-notification>","commandMode":"task-notification"}}"#;
+        let content = format!(
+            "{}\n{}\n{queued}\n{notification}\n",
+            create_sample_user_message("uuid-1", "session-1", "check database A"),
+            create_sample_assistant_message("uuid-2", "session-1", "Checking"),
+        );
+        let file_path = create_test_jsonl_file(&temp_dir, "test.jsonl", &content);
+
+        let messages = load_session_messages(file_path.to_string_lossy().to_string())
+            .await
+            .unwrap();
+        let types: Vec<&str> = messages.iter().map(|m| m.message_type.as_str()).collect();
+        assert_eq!(types, vec!["user", "assistant", "user", "attachment"]);
+        let queued = &messages[2];
+        assert_eq!(queued.uuid, "q1");
+        assert_eq!(queued.role.as_deref(), Some("user"));
+        assert_eq!(
+            queued.content,
+            Some(serde_json::json!("also check database B"))
+        );
+        assert_eq!(messages[3].content, None);
+    }
+
+    /// Claude Code (2.1.302 and later) request bookkeeping: one `api-request-shape`,
+    /// two `api-request-blob` and one `api-request` record. The key sets match real
+    /// transcripts. None of the records carries `isSidechain`, not even in a subagent
+    /// transcript, and a blob's `message` has the shape of a conversation message.
+    fn create_sample_api_request_records(session_id: &str, agent_id: Option<&str>) -> String {
+        let agent = agent_id.map_or(String::new(), |id| format!(r#","agentId":"{id}""#));
+        [
+            format!(
+                r#"{{"type":"api-request-shape","sessionId":"{session_id}"{agent},"shapeHash":"s1","timestamp":"2025-06-26T10:00:30Z","version":"2.1.319","shape":{{"system":[]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"api-request-blob","sessionId":"{session_id}"{agent},"hash":"h1","message":{{"role":"user","content":"Hello"}}}}"#
+            ),
+            format!(
+                r#"{{"type":"api-request-blob","sessionId":"{session_id}"{agent},"hash":"h2","message":{{"role":"assistant","content":[{{"type":"text","text":"Hi!"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"api-request","sessionId":"{session_id}"{agent},"id":"req-1","timestamp":"2025-06-26T10:00:30Z","version":"2.1.319","querySource":"repl_main_thread","shapeHash":"s1","params":{{}},"keep":0,"tail":["h1","h2"],"cacheControl":{{}},"requestDigest":"d1"}}"#
+            ),
+        ]
+        .join("\n")
+    }
+
+    /// A subagent transcript as Claude Code writes it: every conversation line is a
+    /// sidechain line, and the request records interleave with them.
+    fn create_sample_subagent_transcript(session_id: &str, agent_id: &str) -> String {
+        format!(
+            r#"{{"uuid":"sub-1","sessionId":"{session_id}","agentId":"{agent_id}","timestamp":"2025-06-26T10:02:00Z","type":"user","isSidechain":true,"message":{{"role":"user","content":"Subtask"}}}}
+{records}
+{{"uuid":"sub-2","sessionId":"{session_id}","agentId":"{agent_id}","timestamp":"2025-06-26T10:03:00Z","type":"assistant","isSidechain":true,"message":{{"role":"assistant","content":[{{"type":"text","text":"Done"}}],"id":"msg_sub","model":"claude-opus-4-20250514","usage":{{"input_tokens":10,"output_tokens":5}}}}}}
+"#,
+            records = create_sample_api_request_records(session_id, Some(agent_id)),
+        )
+    }
+
+    fn create_sample_session_with_api_requests(session_id: &str) -> String {
+        format!(
+            "{}\n{}\n{}\n",
+            create_sample_user_message("uuid-1", session_id, "Hello"),
+            create_sample_api_request_records(session_id, None),
+            create_sample_assistant_message("uuid-2", session_id, "Hi!"),
+        )
+    }
+
+    /// A project folder holding one session and one of its subagent transcripts at
+    /// `<session>/subagents/agent-<id>.jsonl`, the layout Claude Code writes.
+    fn create_project_with_subagent_transcript() -> TempDir {
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::write(
+            temp_dir.path().join("session-1.jsonl"),
+            create_sample_session_with_api_requests("session-1"),
+        )
+        .unwrap();
+        let subagents = temp_dir.path().join("session-1").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        std::fs::write(
+            subagents.join("agent-a1.jsonl"),
+            create_sample_subagent_transcript("session-1", "a1"),
+        )
+        .unwrap();
+        temp_dir
+    }
+
+    #[tokio::test]
+    async fn test_api_request_records_are_not_viewer_messages() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = create_test_jsonl_file(
+            &temp_dir,
+            "test.jsonl",
+            &create_sample_session_with_api_requests("session-1"),
+        );
+        let file_path = file_path.to_string_lossy().to_string();
+
+        let messages = load_session_messages(file_path.clone()).await.unwrap();
+        let types: Vec<&str> = messages.iter().map(|m| m.message_type.as_str()).collect();
+        assert_eq!(types, vec!["user", "assistant"]);
+
+        let page = load_session_messages_paginated(file_path, 0, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(page.total_count, 2);
+    }
+
+    #[tokio::test]
+    async fn test_api_request_records_are_not_counted() {
+        let content = create_sample_session_with_api_requests("session-1");
+        let session = load_single_session(&content).await;
+        assert_eq!(session.message_count, 2);
+
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = create_test_jsonl_file(&temp_dir, "test.jsonl", &content);
+        let count = get_session_message_count(file_path.to_string_lossy().to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    /// #735: with the sidechain filter on, a subagent transcript must not be listed
+    /// as a session of its own just because its request records lack `isSidechain`.
+    #[tokio::test]
+    async fn test_sidechain_filter_hides_subagent_transcript_with_api_request_records() {
+        let temp_dir = create_project_with_subagent_transcript();
+        let project_path = temp_dir.path().to_string_lossy().to_string();
+
+        // The fixture is reachable: without the filter both files are listed.
+        let all = load_project_sessions(project_path.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+
+        let filtered = load_project_sessions(project_path.clone(), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].file_path.ends_with("session-1.jsonl"));
+        assert_eq!(filtered[0].message_count, 2);
+
+        let page = load_project_sessions_page(project_path, Some(true), Some(0), Some(10))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.sessions.len(), 1);
+    }
+
+    /// A metadata cache written before request records were excluded holds their
+    /// counts. It must be reparsed rather than trusted, or every subagent transcript
+    /// it lists stays listed until the file changes.
+    #[tokio::test]
+    async fn test_cache_from_before_api_request_exclusion_is_reparsed() {
+        let temp_dir = create_project_with_subagent_transcript();
+        let project_path = temp_dir.path().to_string_lossy().to_string();
+        load_project_sessions(project_path.clone(), Some(true))
+            .await
+            .unwrap();
+
+        // Rewrite the cache as the previous version left it: version 12, and the
+        // subagent transcript's count including its four request records.
+        let cache_path = temp_dir.path().join(".session_cache.json");
+        let mut cache: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        cache["version"] = serde_json::json!(12);
+        let entries = cache["entries"].as_object_mut().unwrap();
+        let (_, subagent_entry) = entries
+            .iter_mut()
+            .find(|(path, _)| path.contains("agent-a1.jsonl"))
+            .expect("the subagent transcript is cached");
+        let count = subagent_entry["session"]["message_count"].as_u64().unwrap();
+        subagent_entry["session"]["message_count"] = serde_json::json!(count + 4);
+        std::fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
+
+        let filtered = load_project_sessions(project_path, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].file_path.ends_with("session-1.jsonl"));
+    }
+
+    /// The subagent list labels each transcript "N messages", and the Inspector
+    /// shows the same count after opening it. It must match what the viewer then
+    /// loads, so request records are not counted here either.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_subagent_message_count_matches_viewer() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let temp_dir = create_project_with_subagent_transcript();
+        let session_path = temp_dir.path().join("session-1.jsonl");
+
+        let subagents = get_session_subagents(session_path.to_string_lossy().to_string())
+            .await
+            .unwrap();
+        assert_eq!(subagents.len(), 1);
+
+        // Every line of a subagent transcript is a sidechain line, so the viewer
+        // opens it with the sidechain filter off.
+        let page = load_session_messages_paginated(subagents[0].file_path.clone(), 0, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(page.total_count, 2);
+        assert_eq!(subagents[0].message_count, page.total_count);
+    }
+
+    /// A forked agent's transcript opens with a `fork-context-ref` record, which has
+    /// neither `sessionId` nor `timestamp`. The parser drops such lines, so the
+    /// subagent count must not include them.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_subagent_message_count_skips_lines_the_parser_drops() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let temp_dir = create_project_with_subagent_transcript();
+        let session_path = temp_dir.path().join("session-1.jsonl");
+        let agent_path = temp_dir
+            .path()
+            .join("session-1")
+            .join("subagents")
+            .join("agent-a1.jsonl");
+        // Key set copied from real forked-agent transcripts; values are invented.
+        let fork_ref = r#"{"type":"fork-context-ref","agentId":"a1","parentSessionId":"session-1","parentLastUuid":"uuid-2","contextLength":2}"#;
+        let transcript = std::fs::read_to_string(&agent_path).unwrap();
+        std::fs::write(&agent_path, format!("{fork_ref}\n{transcript}")).unwrap();
+
+        let subagents = get_session_subagents(session_path.to_string_lossy().to_string())
+            .await
+            .unwrap();
+        let loaded = load_session_messages(agent_path.to_string_lossy().to_string())
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(subagents[0].message_count, loaded.len());
+
+        // The paginated loader and the count API must agree. A total that counts
+        // the dropped line left `has_more` true forever: each "load earlier" page
+        // read only that line, parsed nothing, and kept the same offset.
+        let agent = agent_path.to_string_lossy().to_string();
+        let page = load_session_messages_paginated(agent.clone(), 0, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(page.total_count, 2);
+        assert!(!page.has_more);
+        assert_eq!(get_session_message_count(agent, None).await.unwrap(), 2);
+    }
+
+    /// The fast classifier checks only that `sessionId` or `timestamp` is present.
+    /// A JSON `null` must read as absent, as it does for the parser's
+    /// `Option<String>`, or such a line would be counted but never load.
+    #[test]
+    fn test_classify_line_fast_requires_session_id_or_timestamp() {
+        let fast = |line: &str| classify_line_fast(line.as_bytes(), false);
+        assert!(fast(r#"{"type":"user","sessionId":"s"}"#));
+        assert!(fast(
+            r#"{"type":"user","timestamp":"2025-06-26T10:00:00Z"}"#
+        ));
+        assert!(!fast(r#"{"type":"user"}"#));
+        assert!(!fast(
+            r#"{"type":"user","sessionId":null,"timestamp":null}"#
+        ));
+        assert!(!fast(
+            r#"{"type":"fork-context-ref","agentId":"a1","parentSessionId":"s","parentLastUuid":"u","contextLength":2}"#
+        ));
     }
 
     #[tokio::test]
@@ -3002,6 +3243,77 @@ mod tests {
         assert!(page.has_more);
     }
 
+    /// An undated record the viewer still shows (`mode` carries no `timestamp`).
+    /// Not `api-request-blob`: #768 excludes the request records from the viewer.
+    fn create_sample_undated_record(session_id: &str) -> String {
+        format!(r#"{{"type":"mode","sessionId":"{session_id}","mode":"normal"}}"#)
+    }
+
+    #[tokio::test]
+    async fn test_undated_message_inherits_previous_timestamp() {
+        let temp_dir = TempDir::new().unwrap();
+        let content = format!(
+            "{}\n{}\n{}\n",
+            create_sample_user_message_at("u1", "s1", "2025-06-26T10:00:00Z", "first"),
+            create_sample_undated_record("s1"),
+            create_sample_user_message_at("u2", "s1", "2025-06-26T11:00:00Z", "second"),
+        );
+        let file_path = create_test_jsonl_file(&temp_dir, "test.jsonl", &content);
+
+        let messages = load_session_messages(file_path.to_string_lossy().to_string())
+            .await
+            .unwrap();
+
+        let timestamps: Vec<&str> = messages.iter().map(|m| m.timestamp.as_str()).collect();
+        assert_eq!(
+            timestamps,
+            [
+                "2025-06-26T10:00:00Z",
+                "2025-06-26T10:00:00Z",
+                "2025-06-26T11:00:00Z"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_leading_undated_message_takes_next_timestamp() {
+        let temp_dir = TempDir::new().unwrap();
+        let content = format!(
+            "{}\n{}\n",
+            create_sample_undated_record("s1"),
+            create_sample_user_message_at("u1", "s1", "2025-06-26T10:00:00Z", "first"),
+        );
+        let file_path = create_test_jsonl_file(&temp_dir, "test.jsonl", &content);
+
+        let messages = load_session_messages(file_path.to_string_lossy().to_string())
+            .await
+            .unwrap();
+
+        assert_eq!(messages[0].timestamp, "2025-06-26T10:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn test_paginated_undated_message_looks_before_its_page() {
+        let temp_dir = TempDir::new().unwrap();
+        let content = format!(
+            "{}\n{}\n{}\n",
+            create_sample_user_message_at("u1", "s1", "2025-06-26T10:00:00Z", "first"),
+            create_sample_undated_record("s1"),
+            create_sample_user_message_at("u2", "s1", "2025-06-26T11:00:00Z", "second"),
+        );
+        let file_path = create_test_jsonl_file(&temp_dir, "test.jsonl", &content);
+
+        // offset counts from the end: skip "second", take only the blob.
+        let page =
+            load_session_messages_paginated(file_path.to_string_lossy().to_string(), 1, 1, None)
+                .await
+                .unwrap();
+
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].message_type, "mode");
+        assert_eq!(page.messages[0].timestamp, "2025-06-26T10:00:00Z");
+    }
+
     #[tokio::test]
     async fn test_load_session_messages_paginated_merges_continuation_chain() {
         let temp_dir = TempDir::new().unwrap();
@@ -3074,6 +3386,115 @@ mod tests {
         assert_eq!(page.total_count, 5);
         assert_eq!(page.messages.len(), 2); // Only 2 remaining
         assert!(!page.has_more);
+    }
+
+    /// Lines that pass the fast classifier (type plus a present `sessionId` or
+    /// `timestamp`) but fail the full `RawLogEntry` parse: a numeric
+    /// `sessionId`, a numeric `timestamp`, and a numeric `cwd`.
+    fn create_unparseable_classified_lines(tag: &str) -> String {
+        [
+            format!(
+                r#"{{"uuid":"{tag}-bad-sid","sessionId":42,"timestamp":"2025-06-26T10:00:00Z","type":"user","message":{{"role":"user","content":"x"}}}}"#
+            ),
+            format!(
+                r#"{{"uuid":"{tag}-bad-ts","sessionId":"s","timestamp":1750932000,"type":"user","message":{{"role":"user","content":"x"}}}}"#
+            ),
+            format!(
+                r#"{{"uuid":"{tag}-bad-cwd","sessionId":"s","timestamp":"2025-06-26T10:00:00Z","type":"user","cwd":7,"message":{{"role":"user","content":"x"}}}}"#
+            ),
+        ]
+        .join("\n")
+    }
+
+    /// Walk every page from the newest end, as the frontend does, and return
+    /// the loaded uuids oldest-to-newest plus the pages seen. Panics if paging
+    /// does not terminate.
+    async fn walk_all_pages(path: &str, limit: usize) -> (Vec<String>, Vec<MessagePage>) {
+        let mut offset = 0;
+        let mut pages = Vec::new();
+        let mut uuids: Vec<String> = Vec::new();
+        for _ in 0..50 {
+            let page = load_session_messages_paginated(path.to_string(), offset, limit, None)
+                .await
+                .unwrap();
+            assert!(
+                page.next_offset > offset || !page.has_more,
+                "page at offset {offset} did not advance: {page:?}"
+            );
+            let mut older: Vec<String> = page.messages.iter().map(|m| m.uuid.clone()).collect();
+            older.extend(uuids);
+            uuids = older;
+            offset = page.next_offset;
+            let done = !page.has_more;
+            pages.push(page);
+            if done {
+                return (uuids, pages);
+            }
+        }
+        panic!("pagination did not terminate");
+    }
+
+    #[tokio::test]
+    async fn test_paginated_advances_past_unparseable_classified_lines() {
+        let temp_dir = TempDir::new().unwrap();
+        // Oldest valid message, then a full page of lines that classify but
+        // do not parse, then two newer valid messages.
+        let content = format!(
+            "{}\n{}\n{}\n{}\n",
+            create_sample_user_message("uuid-1", "session-1", "Oldest"),
+            create_unparseable_classified_lines("a"),
+            create_sample_user_message("uuid-2", "session-1", "Middle"),
+            create_sample_assistant_message("uuid-3", "session-1", "Newest"),
+        );
+        let path = create_test_jsonl_file(&temp_dir, "test.jsonl", &content);
+        let path = path.to_string_lossy().to_string();
+
+        let (uuids, pages) = walk_all_pages(&path, 2).await;
+        assert_eq!(uuids, vec!["uuid-1", "uuid-2", "uuid-3"]);
+
+        // total_count counts classified lines; next_offset advances by the
+        // lines consumed, including ones that produced no message.
+        let offsets: Vec<(usize, usize, bool, usize)> = pages
+            .iter()
+            .map(|p| (p.messages.len(), p.next_offset, p.has_more, p.total_count))
+            .collect();
+        assert_eq!(
+            offsets,
+            vec![(2, 2, true, 6), (0, 4, true, 6), (1, 6, false, 6)]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_paginated_chain_advances_past_unparseable_classified_lines() {
+        let temp_dir = TempDir::new().unwrap();
+        let older_content = format!(
+            "{}\n{}\n{}\n",
+            create_sample_user_message("uuid-1", "session-1", "Before"),
+            create_unparseable_classified_lines("old"),
+            create_sample_assistant_message("tail-uuid", "session-1", "Earlier reply")
+        );
+        create_test_jsonl_file(&temp_dir, "older.jsonl", &older_content);
+
+        let newer_content = format!(
+            "{{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"boundary-1\",\"logicalParentUuid\":\"tail-uuid\",\"sessionId\":\"session-2\",\"timestamp\":\"2025-06-26T10:02:00Z\"}}\n{}\n{}\n{}\n",
+            create_unparseable_classified_lines("new"),
+            create_sample_user_message("uuid-3", "session-2", "After"),
+            create_sample_assistant_message("uuid-4", "session-2", "Latest reply")
+        );
+        let newer_path = create_test_jsonl_file(&temp_dir, "newer.jsonl", &newer_content);
+        let newer_path = newer_path.to_string_lossy().to_string();
+
+        for limit in 1..=4 {
+            let (uuids, pages) = walk_all_pages(&newer_path, limit).await;
+            assert_eq!(
+                uuids,
+                vec!["uuid-1", "tail-uuid", "boundary-1", "uuid-3", "uuid-4"],
+                "limit {limit}"
+            );
+            let last = pages.last().unwrap();
+            assert_eq!(last.total_count, 11, "limit {limit}");
+            assert_eq!(last.next_offset, 11, "limit {limit}");
+        }
     }
 
     #[tokio::test]
@@ -3373,6 +3794,212 @@ mod tests {
         assert!(result.is_ok());
         let sessions = result.unwrap();
         assert_eq!(sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn page_offsets_survive_cache_warming_when_logs_have_been_copied() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().to_string_lossy().into_owned();
+        let copied = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        for i in 0..300 {
+            let id = format!("session-{i:03}");
+            let path = create_test_jsonl_file(
+                &dir,
+                &format!("{id}.jsonl"),
+                &create_sample_user_message("uuid", &id, "copied session"),
+            );
+            // All files are newer than their messages. Ties must also be stable.
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(copied + std::time::Duration::from_secs(i / 3))
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let mut ids = std::collections::HashSet::new();
+            let mut offset = 0;
+            loop {
+                let page = load_project_sessions_page(
+                    project.clone(),
+                    Some(true),
+                    Some(offset),
+                    Some(250),
+                )
+                .await
+                .unwrap();
+                assert_eq!(page.total, 300);
+                assert!(page.next_offset > offset);
+                for session in page.sessions {
+                    assert!(ids.insert(session.session_id), "repeated a previous page");
+                }
+                if !page.has_more {
+                    break;
+                }
+                offset = page.next_offset;
+            }
+            assert_eq!(ids.len(), 300);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_scan_between_pages_does_not_move_unseen_files_ahead_of_the_cursor() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().to_string_lossy().into_owned();
+        // Old mtimes in the reverse of the message order. An unrelated full
+        // scan should neither skip b,c nor change the order of this walk.
+        for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+            let path = create_test_jsonl_file(
+                &dir,
+                &format!("{id}.jsonl"),
+                &create_sample_user_message_at(
+                    id,
+                    id,
+                    &format!("2026-01-01T00:0{i}:00Z"),
+                    "message",
+                ),
+            );
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100 - i as u64),
+                )
+                .unwrap();
+        }
+        let first = load_project_sessions_page(project.clone(), None, None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(first.sessions[0].actual_session_id, "a");
+        let all = load_project_sessions(project.clone(), None).await.unwrap();
+        assert_eq!(all[0].actual_session_id, "c");
+        let rest =
+            load_project_sessions_page(project.clone(), None, Some(first.next_offset), Some(2))
+                .await
+                .unwrap();
+        assert_eq!(
+            rest.sessions
+                .iter()
+                .map(|s| s.actual_session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "b"]
+        );
+        let warm = load_project_sessions_page(project.clone(), None, None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(warm.sessions[0].actual_session_id, "c");
+        fs::remove_file(dir.path().join("c.jsonl")).unwrap();
+        let full = load_project_sessions(project.clone(), None).await.unwrap();
+        assert_eq!(full.len(), 2);
+        assert_eq!(load_cache(&project).entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn in_place_rewrite_followed_by_growth_rechecks_the_old_record() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().to_string_lossy().into_owned();
+        let old = create_sample_user_message("a", "s", "before");
+        let path = create_test_jsonl_file(&dir, "s.jsonl", &format!("{old}\n"));
+        assert_eq!(
+            load_project_sessions(project.clone(), None).await.unwrap()[0]
+                .summary
+                .as_deref(),
+            Some("before")
+        );
+        let replaced = old.replace("before", "edited");
+        let added = create_sample_user_message("b", "s", "later");
+        fs::write(path, format!("{replaced}\n{added}\n")).unwrap();
+        let refreshed = load_project_sessions(project, None).await.unwrap();
+        assert_eq!(refreshed[0].summary.as_deref(), Some("edited"));
+        assert_eq!(refreshed[0].message_count, 2);
+    }
+
+    #[tokio::test]
+    async fn metadata_refresh_rechecks_same_size_replacement_within_a_second() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().to_string_lossy().into_owned();
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let path = dir.path().join("session.jsonl");
+        for (text, nanos) in [("original text", 0), ("replaced text", 400_000_000)] {
+            if path.exists() {
+                fs::remove_file(&path).unwrap();
+            }
+            let mut file = File::create(&path).unwrap();
+            writeln!(
+                file,
+                "{}",
+                create_sample_user_message("one", "session", text)
+            )
+            .unwrap();
+            file.set_modified(time + std::time::Duration::from_nanos(nanos))
+                .unwrap();
+            drop(file);
+            let page = load_project_sessions_page(project.clone(), None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(page.sessions[0].summary.as_deref(), Some(text));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_error_does_not_cache_an_empty_session_after_access_is_restored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().to_string_lossy().into_owned();
+        let line = create_sample_user_message("one", "session", "retry");
+        let path = create_test_jsonl_file(&dir, "session.jsonl", &format!("{line}\n"));
+        let before = FileVersion::at(&path).unwrap();
+        let original = path.metadata().unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged runner can still read a mode-000 file.
+        if File::open(&path).is_err() {
+            let page = load_project_sessions_page(project.clone(), None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(page.sessions.len(), 0);
+            assert!(!load_cache(&project)
+                .entries
+                .contains_key(path.to_string_lossy().as_ref()));
+        }
+        fs::set_permissions(&path, original).unwrap();
+        // chmod updates Unix ctime. Identity, length and content mtime
+        // are unchanged, and the failed read must not have seeded a row.
+        let after = FileVersion::at(&path).unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.len, before.len);
+        assert_eq!(after.modified, before.modified);
+        let page = load_project_sessions_page(project, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].message_count, 1);
+    }
+
+    #[tokio::test]
+    async fn metadata_refresh_retries_an_incomplete_last_line() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().to_string_lossy().into_owned();
+        let first = create_sample_user_message("one", "session", "first message");
+        let last = create_sample_user_message("two", "session", "second message");
+        let path =
+            create_test_jsonl_file(&dir, "session.jsonl", &format!("{first}\n{}", &last[..36]));
+        assert_eq!(
+            load_project_sessions(project.clone(), None).await.unwrap()[0].message_count,
+            1
+        );
+        let mut file = File::options().append(true).open(path).unwrap();
+        writeln!(file, "{}", &last[36..]).unwrap();
+        drop(file);
+        assert_eq!(
+            load_project_sessions(project.clone(), None).await.unwrap()[0].message_count,
+            2
+        );
+        let page = load_project_sessions_page(project, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(page.sessions[0].message_count, 2);
     }
 
     #[tokio::test]
@@ -3872,6 +4499,147 @@ mod tests {
         assert_eq!(result2.len(), 1);
         assert_eq!(result2[0].message_count, 4); // 2 original + 2 appended
         assert_eq!(result2[0].last_message_time, "2025-06-26T10:03:00Z");
+    }
+
+    #[tokio::test]
+    async fn idless_rows_keep_the_same_id_across_pages_search_and_navigation() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("projects").join("p");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("test.jsonl");
+        let path = file.to_string_lossy().into_owned();
+        // Claude Code 2.1.346 writes these metadata types without UUIDs.
+        // Include a blank line, an escaped prompt and a duplicate row:
+        // counting nonempty lines or hashing the decoded text is insufficient.
+        let route =
+            r#"{"type":"api-request-route","sessionId":"s","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let side = r#"{"type":"assistant","sessionId":"s","isSidechain":true,"message":{"role":"assistant","content":"child"}}"#;
+        let user = r#"{"type":"user","sessionId":"s","uuid":null,"message":{"role":"user","content":"stable needle\n한글"}}"#;
+        let cost = r#"{"type":"cost-state","sessionId":"s","timestamp":"2026-01-01T00:01:00Z"}"#;
+        let body = format!("{route}\r\n\n{side}\n{user}\n{route}\r\n{cost}");
+        fs::write(&file, &body).unwrap();
+        let full = load_session_messages(path.clone()).await.unwrap();
+        assert_eq!(full.len(), 5);
+        assert_ne!(full[0].uuid, full[3].uuid);
+        for (i, row) in full.iter().rev().enumerate() {
+            let page = load_session_messages_paginated(path.clone(), i, 1, None)
+                .await
+                .unwrap();
+            assert_eq!(page.messages[0].uuid, row.uuid);
+            assert_eq!(
+                get_session_message_offset(path.clone(), row.uuid.clone(), None).unwrap(),
+                Some(i)
+            );
+        }
+        assert_eq!(
+            get_session_message_offset(path.clone(), full[1].uuid.clone(), Some(true)).unwrap(),
+            None
+        );
+        assert_eq!(
+            get_session_message_offset(path.clone(), full[0].uuid.clone(), Some(true)).unwrap(),
+            Some(3)
+        );
+        let hits = crate::commands::session::search_session_messages(
+            "claude".into(),
+            path.clone(),
+            "stable needle".into(),
+            None,
+            Some(true),
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_uuid, full[2].uuid);
+        assert_eq!(hits[0].message_index, 1);
+        let global = crate::commands::session::search_messages(
+            dir.path().to_string_lossy().into_owned(),
+            "stable needle".into(),
+            serde_json::json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].uuid, full[2].uuid);
+
+        // A trailing delimiter comes and goes as the writer appends.
+        for ending in ["\n", "\r\n"] {
+            fs::write(&file, format!("{body}{ending}")).unwrap();
+            let last = load_session_messages(path.clone())
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(last.uuid, full[4].uuid);
+            let head = load_session_messages_paginated(path.clone(), 0, 1, None)
+                .await
+                .unwrap();
+            assert_eq!(head.messages[0].uuid, last.uuid);
+            assert_eq!(
+                get_session_message_offset(path.clone(), last.uuid, None).unwrap(),
+                Some(0)
+            );
+        }
+        fs::write(&file, &body).unwrap();
+        let appended = format!("{body}\n{route}\n");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(format!("\n{route}\n").as_bytes())
+            .unwrap();
+        assert_eq!(
+            get_session_message_offset(path.clone(), full[2].uuid.clone(), None).unwrap(),
+            Some(3)
+        );
+        fs::write(&file, appended.replace("stable needle", "edited needle")).unwrap();
+        assert_eq!(
+            get_session_message_offset(path.clone(), full[2].uuid.clone(), None).unwrap(),
+            None
+        );
+        assert_ne!(
+            load_session_messages(path).await.unwrap()[2].uuid,
+            full[2].uuid
+        );
+    }
+
+    #[tokio::test]
+    async fn idless_rows_distinguish_files_and_never_override_explicit_identifiers() {
+        let temp = TempDir::new().unwrap();
+        let raw = r#"{"type":"atis-latch","sessionId":"s","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let a = create_test_jsonl_file(&temp, "a.jsonl", raw)
+            .to_string_lossy()
+            .into_owned();
+        let b = create_test_jsonl_file(&temp, "b.jsonl", raw)
+            .to_string_lossy()
+            .into_owned();
+        let first = load_session_messages(a.clone())
+            .await
+            .unwrap()
+            .remove(0)
+            .uuid;
+        let second = load_session_messages(b.clone())
+            .await
+            .unwrap()
+            .remove(0)
+            .uuid;
+        assert_ne!(first, second);
+        assert_eq!(
+            get_session_message_offset(b.clone(), first.clone(), None).unwrap(),
+            None
+        );
+        // A real recorded ID may look identical to a derived ID.
+        fs::write(
+            &b,
+            format!(
+                "{raw}\n{}\n",
+                create_sample_user_message(&first, "s", "explicit")
+            ),
+        )
+        .unwrap();
+        assert_eq!(get_session_message_offset(b, first, None).unwrap(), Some(0));
     }
 
     #[tokio::test]
@@ -4556,6 +5324,11 @@ mod tests {
         );
     }
 
+    /// The canonical folder a test's files are read inside.
+    fn canonical(dir: &TempDir) -> PathBuf {
+        dir.path().canonicalize().unwrap()
+    }
+
     #[test]
     fn read_subagent_tool_use_id_reads_meta_json() {
         let dir = TempDir::new().unwrap();
@@ -4566,7 +5339,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            read_subagent_tool_use_id(&meta),
+            read_subagent_tool_use_id(&meta, &canonical(&dir)),
             Some("toolu_123".to_string())
         );
     }
@@ -4576,21 +5349,24 @@ mod tests {
         let dir = TempDir::new().unwrap();
         // Missing file.
         assert_eq!(
-            read_subagent_tool_use_id(&dir.path().join("nope.meta.json")),
+            read_subagent_tool_use_id(&dir.path().join("nope.meta.json"), &canonical(&dir)),
             None
         );
         // Present but no toolUseId (older meta or different shape).
         let meta = dir.path().join("agent-y.meta.json");
         std::fs::write(&meta, r#"{"agentType":"task"}"#).unwrap();
-        assert_eq!(read_subagent_tool_use_id(&meta), None);
+        assert_eq!(read_subagent_tool_use_id(&meta, &canonical(&dir)), None);
         // Empty toolUseId is treated as absent.
         let meta_empty = dir.path().join("agent-z.meta.json");
         std::fs::write(&meta_empty, r#"{"toolUseId":""}"#).unwrap();
-        assert_eq!(read_subagent_tool_use_id(&meta_empty), None);
+        assert_eq!(
+            read_subagent_tool_use_id(&meta_empty, &canonical(&dir)),
+            None
+        );
         // Invalid JSON is non-fatal.
         let meta_bad = dir.path().join("agent-bad.meta.json");
         std::fs::write(&meta_bad, "not json").unwrap();
-        assert_eq!(read_subagent_tool_use_id(&meta_bad), None);
+        assert_eq!(read_subagent_tool_use_id(&meta_bad, &canonical(&dir)), None);
     }
 
     #[cfg(unix)]
@@ -4601,7 +5377,7 @@ mod tests {
         std::fs::write(&real, r#"{"toolUseId":"toolu_real"}"#).unwrap();
         let link = dir.path().join("agent-link.meta.json");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert_eq!(read_subagent_tool_use_id(&link), None);
+        assert_eq!(read_subagent_tool_use_id(&link, &canonical(&dir)), None);
     }
 
     /// A read that keeps failing ends a metadata scan: `BufRead::lines`
@@ -4619,5 +5395,68 @@ mod tests {
         assert_eq!(session_lines(BufReader::new(Unreadable)).count(), 0);
         let mixed: &[u8] = b"one\n\xff\ntwo\n";
         assert_eq!(session_lines(mixed).collect::<Vec<_>>(), ["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn provider_uri_sessions_have_no_subagents_to_load() {
+        // Virtual ids name database rows, not files. There is no subagent
+        // folder to scan, and reporting a path error on every selection made
+        // these conversations look broken.
+        let subagents = get_session_subagents("cursor://composer-123".to_string())
+            .await
+            .unwrap();
+        assert!(subagents.is_empty());
+    }
+
+    /// #848: a Crush sub-agent run is a child `sessions` row (id
+    /// `<assistant message id>$$<tool call id>`), listed by the panel under
+    /// its parent and linked to the call that spawned it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn crush_sub_agent_runs_are_listed_under_their_parent_session() {
+        let home = crate::test_utils::SandboxHome::new();
+        let project = home.path().join("projects").join("demo");
+        let crush_dir = project.join(".crush");
+        std::fs::create_dir_all(&crush_dir).unwrap();
+        let conn = rusqlite::Connection::open(crush_dir.join("crush.db")).unwrap();
+        let child = "24ecc5a7-0f0c-4e0e-b40d-7b761f8a3b9a$$call_ff2c87f7";
+        let parent = "956a8b87-8531-43e9-9ee4-6ff155f9a29b";
+        conn.execute_batch(&format!(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, title TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+                 parts TEXT NOT NULL default '[]', created_at INTEGER NOT NULL);
+             INSERT INTO sessions VALUES ('{parent}', NULL, 'Demo session', 1795577949, 1795577949);
+             INSERT INTO sessions VALUES ('{child}', '{parent}', 'Lister', 1795577950, 1795577949);
+             INSERT INTO messages VALUES ('m1', '{child}', 'user',
+                 '[{{\"type\":\"text\",\"data\":{{\"text\":\"Enumerate the src directory (sub task)\"}}}}]', 1795577949);"
+        ))
+        .unwrap();
+        drop(conn);
+
+        let session = format!("crush://{}#{parent}", project.display());
+        let subagents = get_session_subagents(session).await.unwrap();
+        assert_eq!(subagents.len(), 1);
+        assert_eq!(subagents[0].agent_id, child);
+        assert_eq!(
+            subagents[0].file_path,
+            format!("crush://{}#{child}", project.display())
+        );
+        assert_eq!(subagents[0].tool_use_id.as_deref(), Some("call_ff2c87f7"));
+        assert_eq!(subagents[0].message_count, 1);
+        assert_eq!(subagents[0].summary.as_deref(), Some("Lister"));
+
+        // The run itself has no runs, and a path without a session id none.
+        let child_session = subagents[0].file_path.clone();
+        assert!(get_session_subagents(child_session)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(
+            get_session_subagents(format!("crush://{}", project.display()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

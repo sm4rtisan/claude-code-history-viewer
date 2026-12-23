@@ -94,6 +94,25 @@ describe('useFileWatcher', () => {
   });
 
   describe('cleanup', () => {
+    it('ignores a late callback from the previous subscription after restarting', async () => {
+      const onSessionChanged = vi.fn();
+      mockListen.mockResolvedValue(vi.fn());
+      const { result, rerender } = renderHook(
+        (enabled) => useFileWatcher({ enabled, onSessionChanged, debounceMs: 0 }),
+        { initialProps: true }
+      );
+      await waitFor(() => expect(result.current.isWatching).toBe(true));
+      const stale = mockListen.mock.calls[0]![1];
+      rerender(false);
+      rerender(true);
+      await waitFor(() => expect(mockListen).toHaveBeenCalledTimes(2));
+      const payload = { projectPath: '/p', sessionPath: '/p/old', eventType: 'changed' };
+      stale({ payload });
+      mockListen.mock.calls[1]![1]({ payload: { ...payload, sessionPath: '/p/current' } });
+      await waitFor(() => expect(onSessionChanged).toHaveBeenCalled());
+      expect(onSessionChanged).toHaveBeenCalledExactlyOnceWith({ ...payload, sessionPath: '/p/current' });
+    });
+
     it('should clean up event listeners on unmount', async () => {
       const mockUnlisten = vi.fn();
       mockListen.mockResolvedValue(mockUnlisten);

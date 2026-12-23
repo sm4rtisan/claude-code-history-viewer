@@ -1,3 +1,5 @@
+import type { PaginationState } from "@/types";
+
 /**
  * Pagination Utilities
  *
@@ -24,14 +26,6 @@ export interface BasePaginationState {
  */
 export interface PaginationWithCount extends BasePaginationState {
   totalCount: number;
-}
-
-/**
- * Extended pagination state for recent edits (with additional metadata)
- */
-export interface RecentEditsPaginationState extends BasePaginationState {
-  totalEditsCount: number;
-  uniqueFilesCount: number;
 }
 
 /**
@@ -65,17 +59,6 @@ export const createInitialPaginationWithCount = (
 ): PaginationWithCount => ({
   ...createInitialPagination(limit),
   totalCount: 0,
-});
-
-/**
- * Create initial recent edits pagination state
- */
-export const createInitialRecentEditsPagination = (
-  limit: number = DEFAULT_PAGE_SIZE
-): RecentEditsPaginationState => ({
-  ...createInitialPagination(limit),
-  totalEditsCount: 0,
-  uniqueFilesCount: 0,
 });
 
 // ============================================================================
@@ -153,8 +136,7 @@ export const isPaginationWithCount = (
   return "totalCount" in pagination;
 };
 
-export const isRecentEditsPagination = (
-  pagination: BasePaginationState
-): pagination is RecentEditsPaginationState => {
-  return "totalEditsCount" in pagination && "uniqueFilesCount" in pagination;
-};
+/** Export, search and target resolution must cover both sides of a window. */
+export const hasUnloadedMessages = (
+  pagination: Pick<PaginationState, "hasMore" | "newerOffset">
+): boolean => pagination.hasMore || (pagination.newerOffset ?? 0) > 0;

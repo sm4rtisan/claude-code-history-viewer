@@ -8,6 +8,7 @@ mod message;
 mod metadata;
 mod session;
 mod stats;
+pub(crate) mod tool_results;
 
 #[cfg(test)]
 mod snapshot_tests;

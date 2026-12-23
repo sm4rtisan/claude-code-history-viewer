@@ -34,6 +34,19 @@ describe("getModelLifecycle", () => {
     expect(getModelLifecycle("o4-mini", new Date(2026, 9, 22, 23, 59))?.status).toBe("retiring");
   });
 
+  it("reports where the provider reroutes a retired model's requests", () => {
+    expect(getModelLifecycle("gemini-2.5-pro", new Date(2026, 11, 8, 12))).toEqual({
+      status: "retired",
+      deprecatedAt: "2026-12-01",
+      replacedBy: "gemini-3.8-flash",
+      routedTo: "gemini-3.8-flash",
+    });
+  });
+
+  it("leaves routedTo unset when the provider shuts a model down", () => {
+    expect(getModelLifecycle("claude-opus-4-1-20250805", today)).not.toHaveProperty("routedTo");
+  });
+
   it("ignores the billing provider gate so subscription sessions still get a status", () => {
     expect(getModelLifecycle("copilot/gpt-5-codex", today)?.status).toBe("retired");
   });

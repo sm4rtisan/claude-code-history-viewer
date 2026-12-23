@@ -23,7 +23,9 @@
 //! time rather than carried in the path, so Windows drive colons never have to
 //! be parsed back out of it.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
+use crate::providers::scan_report::ScanReport;
 use crate::utils::{build_provider_message, is_symlink, search_json_value_case_insensitive};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -59,8 +61,14 @@ fn env_dir(key: &str) -> Option<PathBuf> {
 /// The sessions root (`CLINE_SESSION_DATA_DIR`, else `<data dir>/sessions`),
 /// when it exists as a real directory.
 pub(super) fn sessions_dir() -> Option<PathBuf> {
+    sessions_dir_reporting(&ScanReport::default())
+}
+
+/// [`sessions_dir`], recording in `report` a directory on the way that may
+/// not be looked into.
+pub(super) fn sessions_dir_reporting(report: &ScanReport) -> Option<PathBuf> {
     let dir = env_dir("CLINE_SESSION_DATA_DIR").or_else(|| Some(data_dir()?.join("sessions")))?;
-    (dir.is_dir() && !is_symlink(&dir)).then_some(dir)
+    (report.is_dir(&dir) && !is_symlink(&dir)).then_some(dir)
 }
 
 /// Upstream session ids are `<epoch ms>_<nanoid>`; anything else is rejected
@@ -81,12 +89,14 @@ struct Manifest {
     ended_at: Option<String>,
 }
 
-fn read_manifest(session_dir: &Path, id: &str) -> Option<Manifest> {
+/// A session's manifest; one that is there but cannot be read is recorded
+/// in `report`, one that does not parse is not a session.
+fn read_manifest(session_dir: &Path, id: &str, report: &ScanReport) -> Option<Manifest> {
     let path = session_dir.join(format!("{id}.json"));
-    if !path.is_file() || is_symlink(&path) {
+    if !report.is_file(&path) || is_symlink(&path) {
         return None;
     }
-    let value: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+    let value: Value = serde_json::from_str(&report.read_to_string(&path)?).ok()?;
     let text = |v: Option<&Value>| {
         v.and_then(Value::as_str)
             .map(str::trim)
@@ -98,33 +108,74 @@ fn read_manifest(session_dir: &Path, id: &str) -> Option<Manifest> {
         cwd: text(value.get("cwd"))
             .or_else(|| text(value.get("workspace_root")))
             .unwrap_or_else(|| "unknown".to_string()),
-        title: text(value.pointer("/metadata/title")),
+        title: text(value.pointer("/metadata/title"))
+            .map(|title| display_user_text(&title).to_string())
+            .filter(|title| !title.is_empty()),
         started_at: text(value.get("started_at")),
         ended_at: text(value.get("ended_at")),
     })
 }
 
-/// Every session in the store that has a readable manifest.
-fn read_manifests(root: &Path) -> Vec<Manifest> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
+/// Every session in the store that has a readable manifest; what cannot be
+/// read is recorded in `report`.
+fn read_manifests(root: &Path, report: &ScanReport) -> Vec<Manifest> {
+    report
+        .read_dir(root)
+        .into_iter()
         .filter_map(|entry| {
             let id = entry.file_name().to_str()?.to_string();
             let dir = entry.path();
-            if !is_valid_session_id(&id) || is_symlink(&dir) || !dir.is_dir() {
+            if !is_valid_session_id(&id) || is_symlink(&dir) || !report.is_dir(&dir) {
                 return None;
             }
-            read_manifest(&dir, &id)
+            read_manifest(&dir, &id, report)
         })
         .collect()
 }
 
+/// A `[SYSTEM]` reminder the runtime appends as a user-role message, such as
+/// "This run is not complete until you call … `submit_and_exit`". The runtime
+/// stamps these with `metadata.userRunSpan: 0` (they are not user turns), and
+/// upstream's own chat view hides exactly the `userRunSpan == 0` messages whose
+/// text starts with `[SYSTEM]` (`isSystemSteeringMessage`, cline/cline
+/// `apps/examples/desktop-app/webview/components/views/chat/messages/group-messages.ts`
+/// at `34c104e6fc49781cda4adcd73ffdccd8f029fef9`, lines 44-59). A person's own
+/// prompt has no `metadata`, so one that merely begins with `[SYSTEM]` stays.
+fn is_run_nudge(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) == Some("user")
+        && message
+            .pointer("/metadata/userRunSpan")
+            .and_then(Value::as_u64)
+            == Some(0)
+        && content_blocks(message).iter().any(|block| {
+            block
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.trim_start().starts_with("[SYSTEM]"))
+        })
+}
+
+/// The prompt inside the `<user_input mode="act|plan|yolo">…</user_input>`
+/// wrapper the runtime puts around every persisted user turn (`@cline/shared`
+/// 0.2.1 `formatModePrompt`: `` `<user_input mode="${mode}">${text}</user_input>` ``);
+/// `None` for text that is not wrapped.
+fn unwrap_user_input(text: &str) -> Option<&str> {
+    text.trim()
+        .strip_prefix("<user_input")
+        .filter(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == '>'))
+        .and_then(|rest| rest.split_once('>'))
+        .and_then(|(_, body)| body.strip_suffix("</user_input>"))
+        .map(str::trim)
+}
+
+/// `text` as the user typed it: trimmed, without the runtime's wrapper.
+fn display_user_text(text: &str) -> &str {
+    unwrap_user_input(text).unwrap_or_else(|| text.trim())
+}
+
 /// The lead transcript of a session; subagent and team-task transcripts in the
 /// same directory are other files and are never opened here.
-fn read_transcript(root: &Path, id: &str) -> Result<Vec<Value>, String> {
+pub(super) fn transcript_path(root: &Path, id: &str) -> Result<PathBuf, String> {
     if !is_valid_session_id(id) {
         return Err(format!("Invalid Cline session id: {id}"));
     }
@@ -133,6 +184,11 @@ fn read_transcript(root: &Path, id: &str) -> Result<Vec<Value>, String> {
     if is_symlink(&session_dir) || is_symlink(&path) || !path.is_file() {
         return Err(format!("Cline transcript not found for session {id}"));
     }
+    Ok(path)
+}
+
+fn read_transcript(root: &Path, id: &str) -> Result<Vec<Value>, String> {
+    let path = transcript_path(root, id)?;
     let data =
         fs::read_to_string(&path).map_err(|e| format!("Failed to read Cline transcript: {e}"))?;
     let value: Value = serde_json::from_str(&data)
@@ -140,7 +196,13 @@ fn read_transcript(root: &Path, id: &str) -> Result<Vec<Value>, String> {
     Ok(value
         .get("messages")
         .and_then(Value::as_array)
-        .cloned()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| !is_run_nudge(message))
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default())
 }
 
@@ -153,6 +215,11 @@ fn project_name(cwd: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or(cwd)
         .to_string()
+}
+
+/// Opaque project identity of a `cwd` in this store, shared by scan and search.
+fn project_path(cwd: &str) -> String {
+    format!("{PREFIX}{cwd}")
 }
 
 fn content_blocks(message: &Value) -> Vec<Value> {
@@ -179,7 +246,7 @@ fn first_user_text(messages: &[Value]) -> Option<String> {
             (block.get("type").and_then(Value::as_str) == Some("text"))
                 .then(|| block.get("text").and_then(Value::as_str))
                 .flatten()
-                .map(str::trim)
+                .map(display_user_text)
                 .filter(|text| !text.is_empty())
                 .map(String::from)
         })
@@ -242,7 +309,7 @@ fn convert_message(
         timestamp,
         role,
         Some(role),
-        Some(Value::Array(content_blocks(message))),
+        Some(Value::Array(display_blocks(message, role))),
         model,
     );
     if let Some(metrics) = message.get("metrics") {
@@ -250,6 +317,26 @@ fn convert_message(
         converted.cost_usd = metrics.get("cost").and_then(Value::as_f64);
     }
     Some(converted)
+}
+
+/// The blocks of a message as shown: the text of a user turn loses the
+/// runtime's `<user_input>` wrapper.
+fn display_blocks(message: &Value, role: &str) -> Vec<Value> {
+    let mut blocks = content_blocks(message);
+    if role != "user" {
+        return blocks;
+    }
+    for block in &mut blocks {
+        let inner = (block.get("type").and_then(Value::as_str) == Some("text"))
+            .then(|| block.get("text").and_then(Value::as_str))
+            .flatten()
+            .and_then(unwrap_user_input)
+            .map(String::from);
+        if let Some(inner) = inner {
+            block["text"] = Value::String(inner);
+        }
+    }
+    blocks
 }
 
 fn convert_transcript(
@@ -269,10 +356,11 @@ fn convert_transcript(
         .collect()
 }
 
-/// Projects in the store, grouped by each session's working directory.
-pub(super) fn scan_projects_in(root: &Path) -> Vec<ClaudeProject> {
+/// Projects in the store, grouped by each session's working directory; what
+/// could not be read is recorded in `report`.
+pub(super) fn scan_projects_in(root: &Path, report: &ScanReport) -> Vec<ClaudeProject> {
     let mut by_cwd: HashMap<String, Vec<Manifest>> = HashMap::new();
-    for manifest in read_manifests(root) {
+    for manifest in read_manifests(root, report) {
         by_cwd
             .entry(manifest.cwd.clone())
             .or_default()
@@ -294,7 +382,7 @@ pub(super) fn scan_projects_in(root: &Path) -> Vec<ClaudeProject> {
                 .sum();
             ClaudeProject {
                 name: project_name(&cwd),
-                path: format!("{PREFIX}{cwd}"),
+                path: project_path(&cwd),
                 actual_path: cwd,
                 session_count: manifests.len(),
                 message_count,
@@ -308,9 +396,11 @@ pub(super) fn scan_projects_in(root: &Path) -> Vec<ClaudeProject> {
         .collect()
 }
 
-/// Sessions of one project (`cwd`), newest first.
-pub(super) fn load_sessions_in(root: &Path, cwd: &str) -> Vec<ClaudeSession> {
-    let mut sessions: Vec<ClaudeSession> = read_manifests(root)
+/// Sessions of one project (`cwd`), newest first. The manifests that could
+/// not be read are recorded in `report` (a transcript that cannot be read
+/// fails when its messages load).
+pub(super) fn load_sessions_in(root: &Path, cwd: &str, report: &ScanReport) -> Vec<ClaudeSession> {
+    let mut sessions: Vec<ClaudeSession> = read_manifests(root, report)
         .into_iter()
         .filter(|manifest| manifest.cwd == cwd)
         .map(|manifest| {
@@ -357,10 +447,19 @@ pub(super) fn load_sessions_in(root: &Path, cwd: &str) -> Vec<ClaudeSession> {
 /// Messages of one session.
 pub(super) fn load_messages_in(root: &Path, id: &str) -> Result<Vec<ClaudeMessage>, String> {
     let transcript = read_transcript(root, id)?;
-    let started_at = read_manifest(&root.join(id), id)
+    let started_at = read_manifest(&root.join(id), id, &ScanReport::default())
         .and_then(|manifest| manifest.started_at)
         .unwrap_or_default();
     Ok(convert_transcript(&transcript, id, &started_at))
+}
+
+/// The project name of one session (the last component of its `cwd`).
+pub(super) fn project_name_of(root: &Path, id: &str) -> Option<String> {
+    if !is_valid_session_id(id) || is_symlink(&root.join(id)) {
+        return None;
+    }
+    read_manifest(&root.join(id), id, &ScanReport::default())
+        .map(|manifest| project_name(&manifest.cwd))
 }
 
 /// Append messages matching `query_lower` until `results` holds `limit`.
@@ -368,11 +467,17 @@ pub(super) fn search_in(
     root: &Path,
     query_lower: &str,
     limit: usize,
+    filters: &SearchFilters<'_>,
     results: &mut Vec<ClaudeMessage>,
 ) {
-    for manifest in read_manifests(root) {
+    for manifest in read_manifests(root, &ScanReport::default()) {
         if results.len() >= limit {
             return;
+        }
+        let name = project_name(&manifest.cwd);
+        let path = project_path(&manifest.cwd);
+        if !filters.matches_project(Some(&path), Some(&name)) {
+            continue;
         }
         let Ok(transcript) = read_transcript(root, &manifest.id) else {
             continue;
@@ -383,8 +488,9 @@ pub(super) fn search_in(
                 .content
                 .as_ref()
                 .is_some_and(|content| search_json_value_case_insensitive(content, query_lower));
-            if matched {
-                message.project_name = Some(project_name(&manifest.cwd));
+            if matched && filters.matches_message(&message) {
+                message.project_name = Some(name.clone());
+                message.project_path = Some(path.clone());
                 results.push(message);
                 if results.len() >= limit {
                     return;
@@ -546,7 +652,7 @@ mod tests {
     #[test]
     fn scan_groups_sessions_by_cwd() {
         let tmp = store();
-        let projects = scan_projects_in(tmp.path());
+        let projects = scan_projects_in(tmp.path(), &ScanReport::default());
         assert_eq!(projects.len(), 1);
         let project = &projects[0];
         assert_eq!(project.name, "cline");
@@ -560,7 +666,7 @@ mod tests {
     #[test]
     fn sessions_use_the_manifest_title_and_times() {
         let tmp = store();
-        let sessions = load_sessions_in(tmp.path(), CWD);
+        let sessions = load_sessions_in(tmp.path(), CWD, &ScanReport::default());
         assert_eq!(sessions.len(), 1);
         let session = &sessions[0];
         assert_eq!(session.session_id, format!("{PREFIX}{ID}"));
@@ -574,7 +680,7 @@ mod tests {
             .summary
             .as_deref()
             .is_some_and(|s| s.starts_with("can you update")));
-        assert!(load_sessions_in(tmp.path(), "/elsewhere").is_empty());
+        assert!(load_sessions_in(tmp.path(), "/elsewhere", &ScanReport::default()).is_empty());
     }
 
     #[test]
@@ -638,15 +744,17 @@ mod tests {
     #[test]
     fn search_finds_matches_with_their_project() {
         let tmp = store();
+        let filters = SearchFilters::parse(&Value::Null);
         let mut results = Vec::new();
-        search_in(tmp.path(), "small test fixture", 10, &mut results);
+        search_in(tmp.path(), "small test fixture", 10, &filters, &mut results);
         assert_eq!(results.len(), 2, "tool result and final answer");
         assert!(results
             .iter()
-            .all(|m| m.project_name.as_deref() == Some("cline")));
+            .all(|m| m.project_name.as_deref() == Some("cline")
+                && m.project_path.as_deref() == Some(format!("{PREFIX}{CWD}").as_str())));
 
         let mut limited = Vec::new();
-        search_in(tmp.path(), "small test fixture", 1, &mut limited);
+        search_in(tmp.path(), "small test fixture", 1, &filters, &mut limited);
         assert_eq!(limited.len(), 1);
     }
 
@@ -679,7 +787,7 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(&target, tmp.path().join("2_other")).unwrap();
 
-        let projects = scan_projects_in(tmp.path());
+        let projects = scan_projects_in(tmp.path(), &ScanReport::default());
         assert_eq!(projects.len(), 1, "the symlinked session is not read");
     }
 
@@ -711,5 +819,153 @@ mod tests {
         let _session_guard = EnvVarGuard::set("CLINE_SESSION_DATA_DIR", &explicit);
         assert_eq!(sessions_dir(), Some(explicit.clone()), "most specific wins");
         drop(data_guard);
+    }
+
+    const CLI_ID: &str = "1795578707814_v5qte";
+    const CLI_CWD: &str = "/home/user/demo";
+    const NUDGE: &str = "[SYSTEM] This run is not complete until you call one of these terminal completion tools: submit_and_exit. Continue working if requirements are not met. If the task is complete, call the appropriate terminal completion tool now.";
+
+    /// Records of a Cline CLI 3.0.75 headless session (`cline --json "Please
+    /// do two things: …"`), trimmed: the real prompt arrives wrapped in
+    /// `<user_input mode="yolo">` and the runtime appends `[SYSTEM]` nudges
+    /// stamped `metadata.userRunSpan: 0` whenever the model ends a turn
+    /// without calling `submit_and_exit`.
+    fn cli_transcript() -> Value {
+        serde_json::json!({
+            "version": 1,
+            "agent": "lead",
+            "sessionId": CLI_ID,
+            "messages": [
+                {"id": "4e5be8be-78c2-4490-b348-a74be491e200", "role": "user", "ts": 1_795_578_708_016_u64,
+                 "content": [{"type": "text", "text": "<user_input mode=\"yolo\">Please do two things:\n- list the files in src\n- summarize what test.js checks</user_input>"}]},
+                {"id": "msg_joSr0Wq0", "role": "user", "ts": 1_795_578_708_018_u64,
+                 "metadata": {"userRunSpan": 0},
+                 "content": [{"type": "text", "text": NUDGE}]},
+                {"id": "msg_yg71LkO_", "role": "assistant", "ts": 1_795_578_709_757_u64,
+                 "modelInfo": {"id": "qwen2.5-coder:7b", "provider": "openai-compatible"},
+                 "metrics": {"inputTokens": 2681, "outputTokens": 61, "cacheReadTokens": 0, "cacheWriteTokens": 0},
+                 "content": [{"type": "text", "text": "I will list src."}]},
+                {"id": "msg_Iji4OKkg", "role": "user", "ts": 1_795_578_709_759_u64,
+                 "metadata": {"userRunSpan": 0},
+                 "content": [{"type": "text", "text": NUDGE}]},
+                {"id": "msg_x9zR0y-i", "role": "assistant", "ts": 1_795_578_710_913_u64,
+                 "modelInfo": {"id": "qwen2.5-coder:7b", "provider": "openai-compatible"},
+                 "content": [{"type": "tool_use", "id": "call_mxjlu9r6", "name": "submit_and_exit",
+                              "input": {"summary": "Files in src directory listed.", "verified": false}}]},
+                {"id": "msg_p1CJF5cw", "role": "user", "ts": 1_795_578_710_918_u64,
+                 "content": [{"type": "tool_result", "tool_use_id": "call_mxjlu9r6", "name": "submit_and_exit",
+                              "content": "Submission recorded (unverified): Files in src directory listed."}]}
+            ]
+        })
+    }
+
+    fn cli_store(title: Option<&str>, messages: &Value) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(CLI_ID);
+        fs::create_dir_all(&dir).unwrap();
+        let mut metadata =
+            serde_json::json!({"sessionHistoryOrigin": {"mode": "user", "version": "3.0.75"}});
+        if let Some(title) = title {
+            metadata["title"] = Value::String(title.to_string());
+        }
+        let manifest = serde_json::json!({
+            "version": 1,
+            "session_id": CLI_ID,
+            "source": "cli",
+            "started_at": "2026-11-25T03:51:47.816Z",
+            "ended_at": "2026-11-25T03:51:51.086Z",
+            "cwd": CLI_CWD,
+            "prompt": "Please do two things:\n- list the files in src\n- summarize what test.js checks",
+            "metadata": metadata,
+        });
+        fs::write(dir.join(format!("{CLI_ID}.json")), manifest.to_string()).unwrap();
+        fs::write(
+            dir.join(format!("{CLI_ID}.messages.json")),
+            messages.to_string(),
+        )
+        .unwrap();
+        tmp
+    }
+
+    #[test]
+    fn run_nudges_are_not_user_messages() {
+        let tmp = cli_store(Some("Please do two things:"), &cli_transcript());
+        let messages = load_messages_in(tmp.path(), CLI_ID).unwrap();
+        let roles: Vec<_> = messages.iter().map(|m| m.message_type.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "assistant", "user"]);
+        assert!(messages.iter().all(|m| !serde_json::to_string(&m.content)
+            .unwrap()
+            .contains("[SYSTEM]")));
+
+        let sessions = load_sessions_in(tmp.path(), CLI_CWD, &ScanReport::default());
+        assert_eq!(sessions[0].message_count, 4);
+        let projects = scan_projects_in(tmp.path(), &ScanReport::default());
+        assert_eq!(projects[0].message_count, 4);
+
+        let filters = SearchFilters::parse(&Value::Null);
+        let mut results = Vec::new();
+        search_in(
+            tmp.path(),
+            "terminal completion",
+            10,
+            &filters,
+            &mut results,
+        );
+        assert!(results.is_empty(), "the nudge is not searchable");
+    }
+
+    #[test]
+    fn a_prompt_that_starts_with_system_is_kept() {
+        let transcript = serde_json::json!({"messages": [
+            {"id": "u1", "role": "user", "content": [{"type": "text", "text": "<user_input mode=\"act\">[SYSTEM] is a prefix I typed, explain it</user_input>"}]},
+            {"id": "u2", "role": "user", "metadata": {"userRunSpan": 1}, "content": [{"type": "text", "text": "[SYSTEM] second turn"}]}
+        ]});
+        let tmp = cli_store(None, &transcript);
+        let messages = load_messages_in(tmp.path(), CLI_ID).unwrap();
+        assert_eq!(messages.len(), 2, "only userRunSpan 0 marks a nudge");
+    }
+
+    #[test]
+    fn user_input_wrapper_is_stripped_from_messages_and_summary() {
+        let tmp = cli_store(None, &cli_transcript());
+        let messages = load_messages_in(tmp.path(), CLI_ID).unwrap();
+        assert_eq!(
+            messages[0].content,
+            Some(serde_json::json!([{
+                "type": "text",
+                "text": "Please do two things:\n- list the files in src\n- summarize what test.js checks"
+            }]))
+        );
+
+        let sessions = load_sessions_in(tmp.path(), CLI_CWD, &ScanReport::default());
+        assert_eq!(
+            sessions[0].summary.as_deref(),
+            Some("Please do two things:\n- list the files in src\n- summarize what test.js checks")
+        );
+    }
+
+    #[test]
+    fn manifest_title_wins_and_loses_the_wrapper() {
+        let tmp = cli_store(Some("Demo mul task"), &cli_transcript());
+        let sessions = load_sessions_in(tmp.path(), CLI_CWD, &ScanReport::default());
+        assert_eq!(sessions[0].summary.as_deref(), Some("Demo mul task"));
+
+        let wrapped = cli_store(
+            Some("<user_input mode=\"act\">Fix it</user_input>"),
+            &cli_transcript(),
+        );
+        let sessions = load_sessions_in(wrapped.path(), CLI_CWD, &ScanReport::default());
+        assert_eq!(sessions[0].summary.as_deref(), Some("Fix it"));
+    }
+
+    #[test]
+    fn unwrap_user_input_only_touches_the_whole_wrapper() {
+        assert_eq!(
+            unwrap_user_input("<user_input mode=\"plan\">\n hi \n</user_input>"),
+            Some("hi")
+        );
+        assert_eq!(unwrap_user_input("plain"), None);
+        assert_eq!(unwrap_user_input("<user_inputs>x</user_inputs>"), None);
+        assert_eq!(unwrap_user_input("<user_input mode=\"act\">unclosed"), None);
     }
 }

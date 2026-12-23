@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   linearSearchMessages,
+  searchLoadedMessages,
   isSearchIndexReady,
   clearSearchIndex,
 } from "./searchIndex";
@@ -50,8 +51,8 @@ describe("linearSearchMessages", () => {
   it("finds matches case-insensitively", () => {
     const results = linearSearchMessages(messages, "hello");
     expect(results.length).toBe(1);
-    expect(results[0].messageUuid).toBe("msg-1");
-    expect(results[0].messageIndex).toBe(0);
+    expect(results[0]!.messageUuid).toBe("msg-1");
+    expect(results[0]!.messageIndex).toBe(0);
   });
 
   it("finds multiple matches within same message", () => {
@@ -60,10 +61,10 @@ describe("linearSearchMessages", () => {
     // Sorted newest-first with descending matchIndex, so matchIndex 1 comes first
     const msg4Results = results.filter((r) => r.messageUuid === "msg-4");
     expect(msg4Results.length).toBe(2);
-    expect(msg4Results[1].matchIndex).toBe(0);
-    expect(msg4Results[1].matchCount).toBe(2);
-    expect(msg4Results[0].matchIndex).toBe(1);
-    expect(msg4Results[0].matchCount).toBe(2);
+    expect(msg4Results[1]!.matchIndex).toBe(0);
+    expect(msg4Results[1]!.matchCount).toBe(2);
+    expect(msg4Results[0]!.matchIndex).toBe(1);
+    expect(msg4Results[0]!.matchCount).toBe(2);
   });
 
   it("finds matches across multiple messages", () => {
@@ -92,7 +93,7 @@ describe("linearSearchMessages", () => {
     });
     const results = linearSearchMessages([msgWithArray], "calculateTotal");
     expect(results.length).toBe(1);
-    expect(results[0].messageUuid).toBe("msg-array");
+    expect(results[0]!.messageUuid).toBe("msg-array");
   });
 
   it("searches toolUseResult content", () => {
@@ -104,14 +105,14 @@ describe("linearSearchMessages", () => {
     });
     const results = linearSearchMessages([msgWithTool], "file not found");
     expect(results.length).toBe(1);
-    expect(results[0].messageUuid).toBe("msg-tool");
+    expect(results[0]!.messageUuid).toBe("msg-tool");
   });
 
   it("supports toolId filter type", () => {
     const msgWithToolUse = createMessage({
       uuid: "msg-tid",
       type: "assistant",
-      content: [{ type: "tool_use", id: "toolu_abc123", name: "read_file" }],
+      content: [{ type: "tool_use", id: "toolu_abc123", name: "read_file", input: {} }],
     });
     const results = linearSearchMessages(
       [msgWithToolUse],
@@ -119,7 +120,7 @@ describe("linearSearchMessages", () => {
       "toolId",
     );
     expect(results.length).toBe(1);
-    expect(results[0].messageUuid).toBe("msg-tid");
+    expect(results[0]!.messageUuid).toBe("msg-tid");
   });
 
   it("returns results newest-first (descending messageIndex)", () => {
@@ -128,11 +129,11 @@ describe("linearSearchMessages", () => {
     const results = linearSearchMessages(messages, "bug");
     expect(results.length).toBe(3); // msg-3 has 1, msg-4 has 2 = 3 total
     // The result at index 0 should be from msg-4 (latest message with matches)
-    expect(results[0].messageUuid).toBe("msg-4");
+    expect(results[0]!.messageUuid).toBe("msg-4");
     // Results should be in descending messageIndex order
     for (let i = 1; i < results.length; i++) {
-      expect(results[i].messageIndex).toBeLessThanOrEqual(
-        results[i - 1].messageIndex,
+      expect(results[i]!.messageIndex).toBeLessThanOrEqual(
+        results[i - 1]!.messageIndex,
       );
     }
   });
@@ -150,13 +151,13 @@ describe("linearSearchMessages", () => {
     });
     const resultsMidWord = linearSearchMessages([msg], "orld");
     expect(resultsMidWord.length).toBe(1);
-    expect(resultsMidWord[0].messageUuid).toBe("msg-mid");
+    expect(resultsMidWord[0]!.messageUuid).toBe("msg-mid");
 
     // Also verify "bug" embedded in "debugging" is found (forward tokenize
     // would miss this because "debugging" tokens don't include "bug").
     const resultsEmbedded = linearSearchMessages([msg], "bug");
     expect(resultsEmbedded.length).toBe(1);
-    expect(resultsEmbedded[0].messageUuid).toBe("msg-mid");
+    expect(resultsEmbedded[0]!.messageUuid).toBe("msg-mid");
   });
 
   it("searches compaction warnings stored outside summary content", () => {
@@ -168,12 +169,12 @@ describe("linearSearchMessages", () => {
       compactMetadata: {
         trigger: "threshold",
         warning,
-      } as ClaudeMessage["compactMetadata"] & { warning: string },
+      },
     });
 
     const results = linearSearchMessages([compaction], "too little");
     expect(results).toHaveLength(1);
-    expect(results[0].messageUuid).toBe("compact-warning");
+    expect(results[0]!.messageUuid).toBe("compact-warning");
   });
 });
 
@@ -196,7 +197,7 @@ describe("tool_use input indexing (#429)", () => {
     // ...and now the input value is searchable too (previously missed).
     const byInput = linearSearchMessages([msg], "reflectance");
     expect(byInput.length).toBe(1);
-    expect(byInput[0].messageUuid).toBe("tu-1");
+    expect(byInput[0]!.messageUuid).toBe("tu-1");
   });
 
   it("finds nested string values in tool_use.input", () => {
@@ -216,7 +217,7 @@ describe("tool_use input indexing (#429)", () => {
     });
     const results = linearSearchMessages([msg], "reflectance model");
     expect(results.length).toBe(1);
-    expect(results[0].messageUuid).toBe("tu-2");
+    expect(results[0]!.messageUuid).toBe("tu-2");
   });
 
   it("indexes mcp_tool_use input values", () => {
@@ -226,6 +227,7 @@ describe("tool_use input indexing (#429)", () => {
       content: [
         {
           type: "mcp_tool_use",
+          id: "mcp-1",
           server_name: "fs",
           tool_name: "grep",
           input: { pattern: "needle-token" },
@@ -249,4 +251,114 @@ describe("isSearchIndexReady / clearSearchIndex", () => {
     clearSearchIndex();
     expect(isSearchIndexReady()).toBe(false);
   });
+});
+
+describe("complete transcript search in the worker", () => {
+  it("retains every matching row and mid-word hits in newest-first order", async () => {
+    const messages = Array.from({ length: 1_025 }, (_, i) =>
+      createMessage({ uuid: String(i), type: "user", content: "marker selection 한국어" }),
+    );
+    const worker = {
+      onmessage: null as null | ((event: { data: unknown }) => void),
+      postMessage: vi.fn(),
+    };
+    vi.stubGlobal("self", worker);
+    try {
+      await import("./searchWorker");
+      worker.onmessage!({ data: { type: "build", messages } });
+      for (const query of ["한국어", "lection", "MARKER"]) {
+        worker.onmessage!({ data: { type: "search", id: 1, query, filterType: "content" } });
+        const { results } = worker.postMessage.mock.calls.at(-1)![0];
+        expect(results).toHaveLength(messages.length);
+        expect(results).toEqual(linearSearchMessages(messages, query));
+      }
+      worker.onmessage!({ data: { type: "clear" } });
+      worker.onmessage!({ data: { type: "search", id: 2, query: "marker", filterType: "content" } });
+      expect(worker.postMessage).toHaveBeenLastCalledWith({ type: "search-result", id: 2, results: [] });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("local search lifecycle", () => {
+  const rows = [
+    createMessage({ uuid: "one", type: "user", content: "original" }),
+    createMessage({ uuid: "two", type: "assistant", content: "same SAME" }),
+  ];
+  function mockWorker() {
+    const worker = {
+      postMessage: vi.fn(),
+      terminate: vi.fn(),
+      onerror: null as null | (() => void),
+      onmessage: null as null | ((event: { data: unknown }) => void),
+    };
+    vi.stubGlobal("Worker", class {
+      constructor() { return worker; }
+    });
+    return worker;
+  }
+  afterEach(() => {
+    clearSearchIndex();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("searches one full page directly, including tool IDs, without starting a worker", async () => {
+    const worker = mockWorker();
+    const tool = createMessage({ uuid: "tool", type: "assistant", toolUse: { id: "call-987" } });
+    expect(await searchLoadedMessages([tool], "ll-98", "toolId", 1)).toEqual([
+      { messageUuid: "tool", messageIndex: 0, matchIndex: 0, matchCount: 1 },
+    ]);
+    expect(worker.postMessage).not.toHaveBeenCalled();
+    expect(isSearchIndexReady()).toBe(false);
+  });
+
+  it("coalesces edits during a build and ignores late replies from an older query", async () => {
+    const worker = mockWorker();
+    const before = searchLoadedMessages(rows, "a", "content", 1);
+    const mid = searchLoadedMessages(rows, "b", "content", 1);
+    expect(worker.postMessage).toHaveBeenCalledTimes(1);
+    expect(await before).toEqual([]);
+    worker.onmessage!({ data: { type: "build-complete", count: rows.length } });
+    const previous = worker.postMessage.mock.calls.at(-1)![0];
+    expect(previous.query).toBe("b");
+    const latest = searchLoadedMessages(rows, "same", "content", 1);
+    const last = worker.postMessage.mock.calls.at(-1)![0];
+    expect(await mid).toEqual([]);
+    worker.onmessage!({ data: { type: "search-result", id: previous.id, results: [] } });
+    const results = [{ messageUuid: "two", messageIndex: 1, matchIndex: 1, matchCount: 2 }];
+    worker.onmessage!({ data: { type: "search-result", id: last.id, results } });
+    expect(await latest).toEqual(results);
+    const pending = searchLoadedMessages(rows, "abandoned", "content", 1);
+    clearSearchIndex();
+    expect(await pending).toEqual([]);
+    expect(worker.terminate).toHaveBeenCalledOnce();
+    worker.onmessage!({ data: { type: "build-complete", count: rows.length } });
+    expect(isSearchIndexReady()).toBe(false);
+  });
+
+  it.each(["error", "timeout", "uncloneable", "unavailable"])(
+    "preserves all hits and refreshes a same-length snapshot after worker failure (%s)",
+    async (failure) => {
+      vi.useFakeTimers();
+      const worker = mockWorker();
+      if (failure === "unavailable") vi.stubGlobal("Worker", undefined);
+      if (failure === "uncloneable") worker.postMessage.mockImplementation(() => {
+        throw new DOMException("uncloneable", "DataCloneError");
+      });
+      const search = searchLoadedMessages(rows, "same", "content", 1);
+      if (failure === "timeout") vi.advanceTimersByTime(5_000);
+      if (failure === "error") worker.onerror!();
+      expect(await search).toEqual([
+        { messageUuid: "two", messageIndex: 1, matchIndex: 1, matchCount: 2 },
+      ]);
+      expect(await searchLoadedMessages(rows, "igin", "content", 1)).toHaveLength(1);
+      vi.stubGlobal("Worker", undefined);
+      const changed = rows.map((row) => ({ ...row, content: "changed" }));
+      expect(await searchLoadedMessages(changed, "igin", "content", 1)).toEqual([]);
+      expect(await searchLoadedMessages(changed, "ang", "content", 1)).toHaveLength(2);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 });

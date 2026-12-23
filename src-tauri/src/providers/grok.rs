@@ -1,4 +1,6 @@
+use super::scan_report::ScanReport;
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::utils::{
     build_provider_message, detect_git_worktree_info, is_symlink,
@@ -50,11 +52,20 @@ pub fn get_base_path() -> Option<String> {
 }
 
 pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, String> {
+    scan_projects_from_path_reporting(base_path, &ScanReport::default())
+}
+
+/// [`scan_projects_from_path`], recording in `report` the session
+/// directories and files it could not read.
+fn scan_projects_from_path_reporting(
+    base_path: &str,
+    report: &ScanReport,
+) -> Result<Vec<ClaudeProject>, String> {
     crate::utils::require_absolute_path(base_path, "Grok base path")?;
     let base = Path::new(base_path);
     let sessions_root = base.join(SESSIONS_DIR);
 
-    if is_symlink(&sessions_root) || !sessions_root.is_dir() {
+    if is_symlink(&sessions_root) || !report.is_dir(&sessions_root) {
         return Ok(Vec::new());
     }
 
@@ -89,7 +100,7 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
             {
                 continue;
             }
-            if let Some(info) = extract_session_info(&session_entry.path()) {
+            if let Some(info) = extract_session_info(&session_entry.path(), report) {
                 infos.push(info);
             }
         }
@@ -105,6 +116,7 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
         let actual_path = infos
             .iter()
             .find_map(|info| info.cwd.clone())
+            .or_else(|| group_cwd(&project_dir))
             .unwrap_or_else(|| decode_cwd_dirname(&encoded_name));
         let name = project_name_from_actual_path(&actual_path, &encoded_name);
         let message_count = infos.iter().map(|info| info.message_count).sum();
@@ -142,8 +154,13 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
 }
 
 pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
+    scan_projects_reporting(&ScanReport::default())
+}
+
+/// [`scan_projects`], recording in `report` what it could not read.
+pub(crate) fn scan_projects_reporting(report: &ScanReport) -> Result<Vec<ClaudeProject>, String> {
     let base = get_base_path().ok_or("Grok base path not found")?;
-    scan_projects_from_path(&base)
+    scan_projects_from_path_reporting(&base, report)
 }
 
 pub fn load_sessions(
@@ -154,10 +171,29 @@ pub fn load_sessions(
     load_sessions_from_base_path(&base, project_path, exclude_sidechain)
 }
 
+/// [`load_sessions`], recording in `report` what it could not read.
+pub(crate) fn load_sessions_reporting(
+    project_path: &str,
+    report: &ScanReport,
+) -> Result<Vec<ClaudeSession>, String> {
+    let base = get_base_path().ok_or("Grok base path not found")?;
+    load_sessions_from_base_path_reporting(&base, project_path, report)
+}
+
 pub fn load_sessions_from_base_path(
     base_path: &str,
     project_path: &str,
     _exclude_sidechain: bool,
+) -> Result<Vec<ClaudeSession>, String> {
+    load_sessions_from_base_path_reporting(base_path, project_path, &ScanReport::default())
+}
+
+/// [`load_sessions_from_base_path`], recording in `report` the session
+/// directories and files it could not read.
+fn load_sessions_from_base_path_reporting(
+    base_path: &str,
+    project_path: &str,
+    report: &ScanReport,
 ) -> Result<Vec<ClaudeSession>, String> {
     crate::utils::require_absolute_path(base_path, "Grok base path")?;
     let base = Path::new(base_path);
@@ -185,13 +221,14 @@ pub fn load_sessions_from_base_path(
         }
 
         let session_dir = entry.path();
-        let Some(info) = extract_session_info(&session_dir) else {
+        let Some(info) = extract_session_info(&session_dir, report) else {
             continue;
         };
         let project_name = info
             .cwd
-            .as_deref()
-            .map(|cwd| project_name_from_actual_path(cwd, &fallback_project_name))
+            .clone()
+            .or_else(|| group_cwd(&project_dir))
+            .map(|cwd| project_name_from_actual_path(&cwd, &fallback_project_name))
             .unwrap_or_else(|| {
                 project_name_from_actual_path(
                     &decode_cwd_dirname(&fallback_project_name),
@@ -222,15 +259,22 @@ pub fn load_sessions_from_base_path(
     Ok(sessions)
 }
 
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    let dir = message_dir(&get_base_path()?, session_path).ok()?;
+    Version::file(dir.join(CHAT_HISTORY_FILE))?
+        .optional(dir.join(SUMMARY_FILE))?
+        .optional(dir.join("signals.json"))?
+        .optional(dir.join("updates.jsonl"))?
+        .optional(dir.join("events.jsonl"))
+}
+
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     let base = get_base_path().ok_or("Grok base path not found")?;
     load_messages_from_base_path(&base, session_path)
 }
 
-pub fn load_messages_from_base_path(
-    base_path: &str,
-    session_path: &str,
-) -> Result<Vec<ClaudeMessage>, String> {
+fn message_dir(base_path: &str, session_path: &str) -> Result<PathBuf, String> {
     crate::utils::require_absolute_path(base_path, "Grok base path")?;
     let base = Path::new(base_path);
     let session_dir = PathBuf::from(session_path);
@@ -241,7 +285,14 @@ pub fn load_messages_from_base_path(
     if is_symlink(&session_dir) || !session_dir.is_dir() {
         return Err("Grok session path is not a directory".to_string());
     }
+    Ok(session_dir)
+}
 
+pub fn load_messages_from_base_path(
+    base_path: &str,
+    session_path: &str,
+) -> Result<Vec<ClaudeMessage>, String> {
+    let session_dir = message_dir(base_path, session_path)?;
     let session_id = session_dir
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -286,13 +337,122 @@ pub fn load_messages_from_base_path(
     }
 
     attach_session_token_usage(&session_dir, &mut messages);
+    mark_failed_tool_results(&session_dir, &mut messages);
 
     Ok(messages)
 }
 
+/// A user record that is the user's prompt, as content blocks, with a
+/// `<user_query>` wrapper reduced to the text inside it. Grok also writes
+/// context it injects as user records: one with a `synthetic_reason`
+/// (`system_reminder`, `task_completed`, …), or one whose text is nothing
+/// but `<system-reminder>` blocks; those are not prompts.
+fn user_prompt(value: &Value) -> Option<Value> {
+    if value.get("synthetic_reason").is_some_and(|r| !r.is_null()) {
+        return None;
+    }
+    let blocks: Vec<Value> = content_to_blocks(value.get("content"))
+        .as_array()?
+        .iter()
+        .filter(|block| {
+            !block
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(is_system_reminder)
+        })
+        .map(|block| {
+            let inner = block
+                .get("text")
+                .and_then(Value::as_str)
+                .and_then(|text| text.split_once("<user_query>"))
+                // The last closing tag: a prompt may quote the tag itself.
+                .and_then(|(_, rest)| rest.rsplit_once("</user_query>"))
+                .map(|(inner, _)| inner.trim());
+            match inner {
+                Some(inner) => json!({"type": "text", "text": inner}),
+                None => block.clone(),
+            }
+        })
+        .collect();
+    let content = Value::Array(blocks);
+    (!content_is_empty(&content)).then_some(content)
+}
+
+/// Text made only of `<system-reminder>…</system-reminder>` blocks.
+fn is_system_reminder(text: &str) -> bool {
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    while let Some(after) = rest.strip_prefix("<system-reminder>") {
+        let Some((_, tail)) = after.split_once("</system-reminder>") else {
+            return false;
+        };
+        rest = tail.trim_start();
+    }
+    rest.is_empty()
+}
+
+/// Tool calls that failed, by id. `chat_history.jsonl` records only the
+/// output; the outcome is in `updates.jsonl` (`tool_call_update.status`
+/// `failed`) and `events.jsonl` (`tool_completed.outcome` `error`, which
+/// also covers a command that exited non-zero).
+fn failed_tool_calls(session_dir: &Path) -> std::collections::HashSet<String> {
+    let mut failed = std::collections::HashSet::new();
+    for update in read_jsonl_values(&session_dir.join("updates.jsonl")).unwrap_or_default() {
+        let update = update.pointer("/params/update").unwrap_or(&Value::Null);
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call_update")
+            && update.get("status").and_then(Value::as_str) == Some("failed")
+        {
+            if let Some(id) = update.get("toolCallId").and_then(Value::as_str) {
+                failed.insert(id.to_string());
+            }
+        }
+    }
+    for event in read_jsonl_values(&session_dir.join("events.jsonl")).unwrap_or_default() {
+        if event.get("type").and_then(Value::as_str) == Some("tool_completed")
+            && event.get("outcome").and_then(Value::as_str) == Some("error")
+        {
+            if let Some(id) = event.get("tool_call_id").and_then(Value::as_str) {
+                failed.insert(id.to_string());
+            }
+        }
+    }
+    failed
+}
+
+fn mark_failed_tool_results(session_dir: &Path, messages: &mut [ClaudeMessage]) {
+    let failed = failed_tool_calls(session_dir);
+    if failed.is_empty() {
+        return;
+    }
+    for block in messages
+        .iter_mut()
+        .filter_map(|m| m.content.as_mut()?.as_array_mut())
+        .flatten()
+    {
+        let is_failed = block.get("type").and_then(Value::as_str) == Some("tool_result")
+            && block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| failed.contains(id));
+        if is_failed {
+            block["is_error"] = Value::Bool(true);
+        }
+    }
+}
+
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let base = get_base_path().ok_or("Grok base path not found")?;
-    search_from_base_path(&base, query, limit)
+    search_filtered(&base, query, limit, filters)
 }
 
 pub fn search_from_base_path(
@@ -300,10 +460,22 @@ pub fn search_from_base_path(
     query: &str,
     limit: usize,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    search_filtered(base_path, query, limit, &SearchFilters::unrestricted())
+}
+
+fn search_filtered(
+    base_path: &str,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
 
     for project in scan_projects_from_path(base_path)? {
+        if !filters.matches_project(Some(&project.path), Some(&project.name)) {
+            continue;
+        }
         let sessions = match load_sessions_from_base_path(base_path, &project.path, false) {
             Ok(sessions) => sessions,
             Err(error) => {
@@ -326,9 +498,13 @@ pub fn search_from_base_path(
                 }
             };
             for mut message in messages {
+                if !filters.matches_message(&message) {
+                    continue;
+                }
                 if let Some(content) = &message.content {
                     if search_json_value_case_insensitive(content, &query_lower) {
                         message.project_name = Some(project.name.clone());
+                        message.project_path = Some(project.path.clone());
                         results.push(message);
                         if results.len() >= limit {
                             return Ok(results);
@@ -342,7 +518,7 @@ pub fn search_from_base_path(
     Ok(results)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SessionInfo {
     session_id: String,
     cwd: Option<String>,
@@ -354,20 +530,39 @@ struct SessionInfo {
     summary: Option<String>,
 }
 
-fn extract_session_info(session_dir: &Path) -> Option<SessionInfo> {
-    if is_symlink(session_dir) || !session_dir.is_dir() {
+/// A session directory's listing metadata. A session file that cannot be
+/// read is recorded in `report`; one that does not parse is not a session.
+fn extract_session_info(session_dir: &Path, report: &ScanReport) -> Option<SessionInfo> {
+    use super::message_source::Version;
+    super::summary_cache::read(
+        PROVIDER_ID,
+        session_dir,
+        || {
+            if is_symlink(session_dir) || !report.is_empty() {
+                return None;
+            }
+            Version::file(session_dir.join(CHAT_HISTORY_FILE))?
+                .optional(session_dir.join(SUMMARY_FILE))?
+                .optional(session_dir.join("signals.json"))
+        },
+        || read_session_info(session_dir, report),
+    )
+}
+
+fn read_session_info(session_dir: &Path, report: &ScanReport) -> Option<SessionInfo> {
+    if is_symlink(session_dir) || !report.is_dir(session_dir) {
         return None;
     }
     let summary_path = session_dir.join(SUMMARY_FILE);
     let chat_path = session_dir.join(CHAT_HISTORY_FILE);
-    if is_symlink(&summary_path) || !summary_path.is_file() {
+    if is_symlink(&summary_path) || !report.is_file(&summary_path) {
         return None;
     }
-    if is_symlink(&chat_path) || !chat_path.is_file() {
+    if is_symlink(&chat_path) || !report.is_file(&chat_path) {
         return None;
     }
 
-    let summary = read_json_file(&summary_path).ok()?;
+    let summary: Value = serde_json::from_str(&report.read_to_string(&summary_path)?).ok()?;
     let session_id = summary
         .pointer("/info/id")
         .and_then(Value::as_str)
@@ -411,37 +606,37 @@ fn extract_session_info(session_dir: &Path) -> Option<SessionInfo> {
         .unwrap_or(created_at.as_str())
         .to_string();
 
-    let mut message_count = summary
-        .get("num_chat_messages")
-        .or_else(|| summary.get("num_messages"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(0);
+    // The messages the session shows (`num_chat_messages` also counts the
+    // injected context records). A history that cannot be read is recorded
+    // in `report`; the session is still listed by its summary's count.
+    let values: Option<Vec<Value>> = report.read_to_string(&chat_path).map(|content| {
+        content
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    });
+    let message_count = match &values {
+        Some(values) => {
+            let mut counter = 0u64;
+            values
+                .iter()
+                .filter(|value| convert_chat_message(value, "", "", None, &mut counter).is_some())
+                .count()
+        }
+        None => summary
+            .get("num_chat_messages")
+            .or_else(|| summary.get("num_messages"))
+            .and_then(Value::as_u64)
+            .map_or(0, |n| n as usize),
+    };
+    let values = values.unwrap_or_default();
 
     let signals = read_json_file(&session_dir.join("signals.json")).unwrap_or(Value::Null);
-    let mut has_tool_use = signals
+    let has_tool_use = signals
         .get("toolCallCount")
         .and_then(Value::as_u64)
-        .is_some_and(|n| n > 0);
-
-    if message_count == 0 {
-        if let Ok(values) = read_jsonl_values(&chat_path) {
-            message_count = values
-                .iter()
-                .filter(|value| {
-                    matches!(
-                        value.get("type").and_then(Value::as_str),
-                        Some("user" | "assistant" | "tool_result" | "reasoning" | "system")
-                    )
-                })
-                .count();
-            if !has_tool_use {
-                has_tool_use = values.iter().any(value_has_tool_use);
-            }
-        }
-    } else if !has_tool_use {
-        has_tool_use = chat_history_has_tool_use(&chat_path);
-    }
+        .is_some_and(|n| n > 0)
+        || values.iter().any(value_has_tool_use);
 
     if message_count == 0 {
         return None;
@@ -497,16 +692,19 @@ fn convert_chat_message(
                 None,
             ))
         }
-        "user" => Some(build_provider_message(
-            PROVIDER_ID,
-            uuid,
-            session_id,
-            timestamp.to_string(),
-            "user",
-            Some("user"),
-            Some(content_to_blocks(value.get("content"))),
-            None,
-        )),
+        "user" => {
+            let content = user_prompt(value)?;
+            Some(build_provider_message(
+                PROVIDER_ID,
+                uuid,
+                session_id,
+                timestamp.to_string(),
+                "user",
+                Some("user"),
+                Some(content),
+                None,
+            ))
+        }
         "assistant" => {
             let mut blocks = content_to_blocks(value.get("content"));
             if let Some(calls) = value.get("tool_calls").and_then(Value::as_array) {
@@ -631,16 +829,17 @@ fn normalize_content_block(item: &Value) -> Value {
     item.clone()
 }
 
+/// Whether a message has nothing to show: no items, or only blank text.
+/// A block of another kind (an image) is content.
 fn content_is_empty(content: &Value) -> bool {
     match content {
-        Value::Array(items) => {
-            items.is_empty()
-                || items.iter().all(|item| {
-                    item.get("text")
-                        .and_then(Value::as_str)
-                        .map_or(true, |text| text.trim().is_empty())
-                })
-        }
+        Value::Array(items) => items.iter().all(|item| {
+            item.get("type").and_then(Value::as_str) == Some("text")
+                && item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_none_or(|text| text.trim().is_empty())
+        }),
         Value::String(text) => text.trim().is_empty(),
         Value::Null => true,
         _ => false,
@@ -680,6 +879,20 @@ fn decode_cwd_dirname(encoded: &str) -> String {
     urlencoding::decode(encoded)
         .map(std::borrow::Cow::into_owned)
         .unwrap_or_else(|_| encoded.to_string())
+}
+
+/// A project directory whose cwd is too long to encode is named by a slug
+/// and hash, with the cwd in a `.cwd` file beside its sessions
+/// (`docs/user-guide/17-sessions.md`).
+fn group_cwd(project_dir: &Path) -> Option<String> {
+    let marker = project_dir.join(".cwd");
+    if is_symlink(&marker) {
+        return None;
+    }
+    fs::read_to_string(marker)
+        .ok()
+        .map(|cwd| cwd.trim().to_string())
+        .filter(|cwd| !cwd.is_empty())
 }
 
 fn attach_session_token_usage(session_dir: &Path, messages: &mut [ClaudeMessage]) {
@@ -757,28 +970,6 @@ fn value_has_tool_use(value: &Value) -> bool {
         .get("tool_calls")
         .and_then(Value::as_array)
         .is_some_and(|calls| !calls.is_empty())
-}
-
-fn chat_history_has_tool_use(path: &Path) -> bool {
-    use std::io::{BufRead, BufReader};
-
-    if is_symlink(path) || !path.is_file() {
-        return false;
-    }
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(value) = serde_json::from_str::<Value>(&line) {
-            if value_has_tool_use(&value) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn file_modified_iso(path: &Path) -> Option<String> {
@@ -898,7 +1089,7 @@ mod tests {
 
         let lines = [
             r#"{"type":"system","content":"You are Grok."}"#,
-            r#"{"type":"user","content":[{"type":"text","text":"Hello grok"}]}"#,
+            r#"{"type":"user","prompt_index":0,"content":[{"type":"text","text":"<user_query>\nHello grok\n</user_query>"}]}"#,
             r#"{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Thinking about hello"}]}"#,
             r#"{"type":"assistant","content":"Hi there","tool_calls":[{"id":"call-1","name":"read_file","arguments":"{\"target_file\":\"/tmp/a.txt\"}"}],"model_id":"grok-4.5"}"#,
             r#"{"type":"tool_result","tool_call_id":"call-1","content":"file contents"}"#,
@@ -1011,6 +1202,153 @@ mod tests {
 
         let results = search("Hello grok", 10).unwrap();
         assert!(!results.is_empty());
+        assert!(results
+            .iter()
+            .all(|m| m.project_path.as_deref() == Some(projects[0].path.as_str())));
+    }
+
+    #[test]
+    fn search_hits_carry_scanned_project_path_for_same_named_projects() {
+        let temp = TempDir::new().unwrap();
+        for (id, cwd) in [
+            ("sess-a", "/work/client-a/app"),
+            ("sess-b", "/work/client-b/app"),
+        ] {
+            let session_dir = temp
+                .path()
+                .join(SESSIONS_DIR)
+                .join(cwd.replace('/', "%2F"))
+                .join(id);
+            fs::create_dir_all(&session_dir).unwrap();
+            let summary = json!({
+                "info": {"id": id, "cwd": cwd},
+                "created_at": "2026-07-27T20:47:50Z"
+            });
+            fs::write(session_dir.join(SUMMARY_FILE), summary.to_string()).unwrap();
+            fs::write(
+                session_dir.join(CHAT_HISTORY_FILE),
+                r#"{"type":"user","prompt_index":0,"content":[{"type":"text","text":"<user_query>shared needle</user_query>"}]}"#,
+            )
+            .unwrap();
+        }
+        let base = temp.path().to_string_lossy().to_string();
+
+        let projects = scan_projects_from_path(&base).unwrap();
+        assert_eq!(projects.len(), 2);
+        assert!(projects.iter().all(|p| p.name == "app"));
+        assert_ne!(projects[0].path, projects[1].path);
+
+        let hits = search_from_base_path(&base, "needle", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        for hit in &hits {
+            let project = projects
+                .iter()
+                .find(|p| {
+                    load_sessions_from_base_path(&base, &p.path, false)
+                        .unwrap()
+                        .iter()
+                        .any(|s| s.actual_session_id == hit.session_id)
+                })
+                .expect("hit session belongs to a scanned project");
+            assert_eq!(hit.project_path.as_deref(), Some(project.path.as_str()));
+        }
+    }
+
+    /// Records in the shapes Grok 1.0.34 writes (the `SpecStory` capture of
+    /// `grok 1.0.34 (3736acbc8658)`): injected context as user records, the
+    /// prompt in `<user_query>`, and outcomes only in the sidecars.
+    #[test]
+    #[serial]
+    fn injected_user_records_are_not_prompts_and_failed_calls_are_marked() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let session_dir = base.join(SESSIONS_DIR).join("%2Fw").join("s1");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join(SUMMARY_FILE),
+            json!({"info": {"id": "s1", "cwd": "/w"}, "num_chat_messages": 9}).to_string(),
+        )
+        .unwrap();
+        let reminder = |extra: Value| {
+            let mut record = json!({"type": "user", "content": [
+                {"type": "text", "text": "<system-reminder>context</system-reminder>"}]});
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            record.to_string()
+        };
+        let lines = [
+            json!({"type": "system", "content": "rules"}).to_string(),
+            reminder(json!({})),
+            reminder(json!({"synthetic_reason": "system_reminder"})),
+            json!({"type": "user", "prompt_index": 0, "content": [
+                {"type": "text", "text": "<user_query>\nList the files\n</user_query>"}]})
+            .to_string(),
+            json!({"type": "assistant", "content": "Listing.", "tool_calls": [
+                {"id": "c-ok", "name": "list_dir", "arguments": "{}"},
+                {"id": "c-cmd", "name": "run_terminal_command", "arguments": "{\"command\":\"ls nope\"}"},
+                {"id": "c-read", "name": "read_file", "arguments": "{\"target_file\":\"x\"}"}]})
+            .to_string(),
+            json!({"type": "tool_result", "tool_call_id": "c-ok", "content": "a.txt"}).to_string(),
+            json!({"type": "tool_result", "tool_call_id": "c-cmd", "content": "exit: 1\nls: nope"})
+                .to_string(),
+            json!({"type": "tool_result", "tool_call_id": "c-read", "content": "Error: x does not exist"})
+                .to_string(),
+            reminder(json!({"prompt_index": 1, "synthetic_reason": "task_completed"})),
+        ];
+        fs::write(session_dir.join(CHAT_HISTORY_FILE), lines.join("\n")).unwrap();
+        let update = |id: &str, status: &str| {
+            json!({"timestamp": 1, "method": "session/update", "params": {"update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": id, "status": status}}})
+            .to_string()
+        };
+        fs::write(
+            session_dir.join("updates.jsonl"),
+            [
+                update("c-ok", "completed"),
+                update("c-cmd", "completed"),
+                update("c-read", "failed"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        fs::write(
+            session_dir.join("events.jsonl"),
+            json!({"type": "tool_completed", "tool_call_id": "c-cmd", "tool_name": "run_terminal_command",
+                "outcome": "error"})
+            .to_string(),
+        )
+        .unwrap();
+
+        let base = base.to_string_lossy().to_string();
+        let messages = load_messages_from_base_path(&base, &session_dir.to_string_lossy()).unwrap();
+        let prompts: Vec<&Value> = messages
+            .iter()
+            .filter(|m| m.message_type == "user")
+            .filter_map(|m| m.content.as_ref()?.as_array()?.first())
+            .filter(|b| b["type"] == "text")
+            .collect();
+        assert_eq!(prompts.len(), 1, "only the typed prompt");
+        assert_eq!(prompts[0]["text"], "List the files");
+
+        let result = |id: &str| {
+            messages
+                .iter()
+                .filter_map(|m| m.content.as_ref()?.as_array())
+                .flatten()
+                .find(|b| b["tool_use_id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert!(result("c-ok").get("is_error").is_none());
+        assert_eq!(result("c-cmd")["is_error"], true, "events.jsonl outcome");
+        assert_eq!(result("c-read")["is_error"], true, "updates.jsonl status");
+
+        let projects = scan_projects_from_path(&base).unwrap();
+        let sessions = load_sessions_from_base_path(&base, &projects[0].path, false).unwrap();
+        assert_eq!(sessions[0].message_count, messages.len());
     }
 
     #[test]
@@ -1050,5 +1388,23 @@ mod tests {
             .and_then(|item| item.get("name"))
             .and_then(Value::as_str);
         assert_eq!(name, Some("web_search"));
+    }
+
+    #[test]
+    fn an_image_only_prompt_is_content_and_blank_text_is_not() {
+        let image = json!([{"type": "image", "source": {"type": "base64", "data": "AA=="}}]);
+        assert!(!content_is_empty(&image));
+        assert!(content_is_empty(&json!([{"type": "text", "text": "  "}])));
+        assert!(content_is_empty(&json!([])));
+    }
+
+    #[test]
+    fn a_prompt_quoting_the_wrapper_tag_keeps_its_text() {
+        let record = json!({"type": "user", "content":
+            "<user_query>Explain <user_query>x</user_query> literally.</user_query>"});
+        assert_eq!(
+            user_prompt(&record).unwrap()[0]["text"],
+            "Explain <user_query>x</user_query> literally."
+        );
     }
 }
